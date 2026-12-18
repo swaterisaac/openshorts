@@ -39,6 +39,7 @@ import light_source
 import media_auth
 import remote_worker
 import source_cache
+import manual_clips_jobs
 import yt_account
 import api_role as _api_role
 from jsonfile import write_json_atomic
@@ -2008,6 +2009,203 @@ def _recut_captioner(clip):
         return None
     return lambda path, transcript, start, end: _restyle_captions(
         path, transcript, start, end, style)
+
+
+# --- Local attempt records (self-host retry dashboard) ------------------------
+# One JSON per job directory so the dashboard can list past attempts and retry
+# them after a restart. Never holds credentials: only source URL/name, options
+# and stage/status. Hidden files are ignored by the sweeps and /videos.
+_ATTEMPT_FILE = ".attempt.json"
+_ATTEMPT_ENV_KEYS = (
+    "AUTO_HOOK", "AUTO_HOOK_STYLE", "AUTO_CAPTIONS",
+    "CLIP_TARGET_MIN", "CLIP_TARGET_MAX", "CLIP_MIN_SECONDS", "CLIP_MAX_SECONDS",
+    "CLIP_CUSTOM_INSTRUCTIONS",
+)
+
+
+def _attempt_path(job_id):
+    return os.path.join(OUTPUT_DIR, job_id, _ATTEMPT_FILE)
+
+
+def _read_attempt(job_id):
+    try:
+        with open(_attempt_path(job_id)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_attempt(job_id, data):
+    try:
+        job_dir = os.path.join(OUTPUT_DIR, job_id)
+        os.makedirs(job_dir, exist_ok=True)
+        write_json_atomic(_attempt_path(job_id), data)
+    except Exception as e:
+        print(f"⚠️ Could not write attempt metadata for {job_id}: {e}")
+
+
+def _update_attempt(job_id, **fields):
+    data = _read_attempt(job_id) or {"job_id": job_id, "created_at": time.time()}
+    data.update(fields)
+    data["updated_at"] = time.time()
+    _write_attempt(job_id, data)
+    return data
+
+
+def _attempt_find_source(job_id, meta=None):
+    """The source video an attempt already has on disk, or None."""
+    meta = meta or {}
+    path = _locate_source(job_id)
+    if path and os.path.isfile(path):
+        return path
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    candidates = []
+    try:
+        for name in os.listdir(job_dir):
+            if (name.startswith(".") or "_clip_" in name or name.startswith("temp_")
+                    or "subtitled_" in name or name.startswith("wm_")
+                    or "hooked_" in name):
+                continue
+            if name.lower().endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v")):
+                p = os.path.join(job_dir, name)
+                if os.path.isfile(p):
+                    candidates.append(p)
+    except OSError:
+        pass
+    if candidates:
+        try:
+            return max(candidates, key=lambda p: os.path.getsize(p))
+        except OSError:
+            return candidates[0]
+    # Upload jobs keep the original outside the job directory.
+    try:
+        matches = [f for f in glob.glob(os.path.join(UPLOAD_DIR, f"{glob.escape(job_id)}_*"))
+                   if not os.path.basename(f).startswith("thumb_")]
+        if matches:
+            return max(matches, key=os.path.getsize)
+    except Exception:
+        pass
+    recorded = meta.get("source_video")
+    if recorded:
+        p = os.path.join(job_dir, os.path.basename(recorded))
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _attempt_extract_transcript(job_id):
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    for meta_file in glob.glob(os.path.join(job_dir, "*_metadata.json")):
+        try:
+            with open(meta_file) as f:
+                t = (json.load(f) or {}).get("transcript") or {}
+            if t.get("segments"):
+                return t
+        except Exception:
+            pass
+    for name in (".transcript_checkpoint.json", "source_transcript.json"):
+        p = os.path.join(job_dir, name)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p) as f:
+                payload = json.load(f) or {}
+            t = payload.get("transcript") if name.startswith(".") else payload
+            if isinstance(t, dict) and t.get("segments"):
+                return t
+        except Exception:
+            pass
+    return None
+
+
+def _attempt_clips_payload(job_id):
+    """The clips already picked for this attempt, from metadata or checkpoint."""
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    cp = os.path.join(job_dir, ".clips_checkpoint.json")
+    if os.path.isfile(cp):
+        try:
+            with open(cp) as f:
+                clips = (json.load(f) or {}).get("clips") or {}
+            if isinstance(clips, dict) and clips.get("shorts"):
+                return clips
+        except Exception:
+            pass
+    for meta_file in glob.glob(os.path.join(job_dir, "*_metadata.json")):
+        try:
+            with open(meta_file) as f:
+                data = json.load(f) or {}
+            if data.get("shorts"):
+                skip = {"transcript", "source_video", "output_format", "light_source",
+                        "source_subtitle_band"}
+                return {k: v for k, v in data.items() if k not in skip}
+        except Exception:
+            pass
+    return None
+
+
+def _attempt_artifacts(job_id, meta=None):
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    if not os.path.isdir(job_dir):
+        return {"source": False, "transcript": False, "analysis": False, "clips": 0}
+    clips = _attempt_clips_payload(job_id)
+    transcript = _attempt_extract_transcript(job_id)
+    return {
+        "source": bool(_attempt_find_source(job_id, meta)),
+        "transcript": bool(transcript and transcript.get("segments")),
+        "analysis": bool(clips and clips.get("shorts")),
+        "clips": len((clips or {}).get("shorts") or []),
+    }
+
+
+def _attempt_note_line(job_id, line):
+    job = jobs.get(job_id)
+    if job is None:
+        return
+    low = line.lower()
+    stage = None
+    if "downloading video from youtube" in low or "download attempt:" in low:
+        stage = "download"
+    elif "transcribing video" in low or "transcribing…" in low or "transcribing..." in low:
+        stage = "transcribe"
+    elif "analyzing with gemini" in low or "analyzing with local llm" in low:
+        stage = "analyze"
+    elif (("found " in low and " clips" in low)
+          or ("reusing " in low and " clips picked" in low)
+          or "processing clip " in low
+          or ("clip " in low and " ready:" in low)
+          or "saved metadata" in low):
+        stage = "render"
+    if stage and job.get("attempt_stage") != stage:
+        job["attempt_stage"] = stage
+        _update_attempt(job_id, stage=stage)
+    m = re.search(r"Video downloaded in .*?: (.+)$", line)
+    if m:
+        _update_attempt(job_id, source_video=os.path.basename(m.group(1).strip()))
+    m = re.search(r"Saved metadata to (.+_metadata\.json)", line)
+    if m:
+        title = os.path.basename(m.group(1)).replace("_metadata.json", "")
+        _update_attempt(job_id, title=title)
+
+
+def _attempt_mark_finished(job_id):
+    job = jobs.get(job_id) or {}
+    logs = list(job.get("logs") or [])
+    tail = list(_visible_logs(logs)[-8:])
+    if job.get("status") == "completed":
+        clips = (job.get("result") or {}).get("clips") or []
+        title = None
+        outdir = job.get("output_dir") or os.path.join(OUTPUT_DIR, job_id)
+        metas = glob.glob(os.path.join(outdir, "*_metadata.json"))
+        if metas:
+            title = os.path.basename(metas[0]).replace("_metadata.json", "")
+        _update_attempt(job_id, status="completed", stage="done",
+                        clips_count=len(clips), title=title, error=None,
+                        logs_tail=tail, finished_at=time.time())
+    else:
+        err = _job_error_text(logs)[-1000:] or "Job failed"
+        _update_attempt(job_id, status="failed", error=err,
+                        logs_tail=tail, finished_at=time.time())
 
 
 def _recover_jobs_from_disk():
@@ -5369,6 +5567,7 @@ def _handle_job_line(job_id, line, remote=False):
     print(f"📝 [Job Output] {decoded_line}")
     if job_id in jobs:
         jobs[job_id]['logs'].append(decoded_line)
+        _attempt_note_line(job_id, decoded_line)
 
 
 REMOTE_MAX_LOG_LINES = 5000
@@ -5537,6 +5736,7 @@ def _finish_job(job_id, returncode, output_dir):
     else:
         jobs[job_id]['status'] = 'failed'
         jobs[job_id]['logs'].append(_scrub_secrets(f"Process failed with exit code {returncode}"))
+    _attempt_mark_finished(job_id)
 
 
 async def _run_main(job_id, cmd, env, tick=None):
@@ -5602,6 +5802,8 @@ async def run_job(job_id, job_data):
 
     jobs[job_id]['status'] = 'processing'
     jobs[job_id]['logs'].append("Job started by worker.")
+    _update_attempt(job_id, status='processing',
+                    stage='download' if _job_source_url(job_data) else 'transcribe')
     print(f"🎬 [run_job] Executing command for {job_id}: {' '.join(cmd)}")
 
     try:
@@ -5613,6 +5815,7 @@ async def run_job(job_id, job_data):
         # Exception text can embed URLs with credentials (e.g. the proxy URL
         # inside a yt-dlp/httpx error) — scrub before it reaches client logs.
         jobs[job_id]['logs'].append(_scrub_secrets(f"Execution error: {str(e)}"))
+        _attempt_mark_finished(job_id)
 
 
 # --- A job rendered by the remote worker -------------------------------------
@@ -6257,6 +6460,9 @@ async def get_config(response: Response):
         # Self-host only: tells the dashboard the Gemini key is optional
         # because the moment picker runs on an OpenAI-compatible server.
         "localLlm": None if BILLING_ENABLED else llm_backend.describe(),
+        # Default editorial brief shown in the pre-generation advanced options.
+        "clipCustomInstructions": ("" if BILLING_ENABLED
+                                   else (os.environ.get("CLIP_CUSTOM_INSTRUCTIONS") or "").strip()),
     }
 
 async def _probe_youtube_quality(url: str) -> dict:
@@ -6675,6 +6881,7 @@ async def process_endpoint(
     max_minutes: Optional[str] = Form(None),
     source_start: Optional[str] = Form(None),
     source_end: Optional[str] = Form(None),
+    custom_instructions: Optional[str] = Form(None),
 ):
     _check_submit_rate(request)
     api_key = await resolve_gemini(request)
@@ -6716,6 +6923,7 @@ async def process_endpoint(
         max_minutes = body.get("max_minutes")
         source_start = body.get("source_start")
         source_end = body.get("source_end")
+        custom_instructions = body.get("custom_instructions")
 
     # Normalize output format (auto = keep pipeline default).
     if output_format not in ("vertical", "horizontal", "square"):
@@ -6801,6 +7009,12 @@ async def process_endpoint(
         env["GEMINI_API_KEY"] = api_key # Override with key from request
     else:
         env.pop("GEMINI_API_KEY", None)  # local-LLM job: main.py must not find a stale key
+    if custom_instructions is not None:
+        cleaned = str(custom_instructions).strip()[:4000]
+        if cleaned:
+            env["CLIP_CUSTOM_INSTRUCTIONS"] = cleaned
+        else:
+            env.pop("CLIP_CUSTOM_INSTRUCTIONS", None)
     # The stdio fix above only covers this process. main.py prints an emoji on
     # its first line and configures nothing, so on a cp1252 console the child
     # still dies before it renders anything -- the server starts and every job
@@ -6824,6 +7038,8 @@ async def process_endpoint(
         if auto_hook_style in HOOK_STYLES:
             env["AUTO_HOOK_STYLE"] = auto_hook_style
         print(f"[auto-hook] job={job_id} style={env.get('AUTO_HOOK_STYLE', 'classic')}")
+    elif auto_hook is not None:
+        env["AUTO_HOOK"] = "0"
 
     # Manual generation controls (discussion #65): optional clip-count target
     # and duration band, forwarded to the selection prompts via the same env
@@ -6860,12 +7076,12 @@ async def process_endpoint(
     if n_clips is not None or min_secs is not None or max_secs is not None:
         print(f"[gen-controls] job={job_id} clips={n_clips} band={min_secs}-{max_secs}")
 
-    # captions=false: the source already carries burned-in subtitles (or the
-    # caller adds its own later), so skip the free auto-caption pass instead
-    # of stacking a second layer. Absent → the deployment default (on).
-    if captions is not None and str(captions).lower() in ("0", "false", "no"):
-        env["AUTO_CAPTIONS"] = "0"
-        print(f"[captions] job={job_id} auto-captions off")
+    # Burned captions are opt-in from the dashboard; explicit true/false from
+    # the caller overrides the deployment default (off in this self-host).
+    if captions is not None:
+        _want_caps = str(captions).strip().lower() in ("1", "true", "yes")
+        env["AUTO_CAPTIONS"] = "1" if _want_caps else "0"
+        print(f"[captions] job={job_id} auto-captions {'on' if _want_caps else 'off'}")
 
     input_path = None
     if url:
@@ -7016,6 +7232,24 @@ async def process_endpoint(
     # sit behind a proxy whose forwarded headers we can't trust), else what the
     # caller connected to.
     api_base = os.environ.get("PUBLIC_API_URL", "").rstrip("/") or str(request.base_url).rstrip("/")
+
+    # Attempt metadata for the local attempts dashboard / retry.
+    attempt_env = {k: env[k] for k in _ATTEMPT_ENV_KEYS if env.get(k) is not None}
+    attempt_env.update(chosen)
+    now_attempt = time.time()
+    _write_attempt(job_id, {
+        "job_id": job_id,
+        "created_at": now_attempt,
+        "updated_at": now_attempt,
+        "source_type": "url" if url else "upload",
+        "url": url,
+        "input_name": os.path.basename(input_path) if input_path else None,
+        "output_format": output_format,
+        "env_overrides": attempt_env,
+        "status": "queued",
+        "stage": "queued",
+        "title": None,
+    })
 
     # Enqueue Job
     _end_submission(job_id)  # from here the job counts in `jobs` itself
@@ -7350,6 +7584,206 @@ async def get_status(job_id: str, request: Request):
     }
 
 
+@app.get("/api/attempts")
+async def list_attempts():
+    """Local attempt history (self-host only): every job directory with an
+    attempt record, merged with the live queue state."""
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    result = []
+    try:
+        names = sorted(os.listdir(OUTPUT_DIR))
+    except OSError:
+        names = []
+    for job_id in names:
+        job_dir = os.path.join(OUTPUT_DIR, job_id)
+        if job_id.startswith(".") or not os.path.isdir(job_dir):
+            continue
+        meta = _read_attempt(job_id)
+        if meta is None:
+            metas = glob.glob(os.path.join(job_dir, "*_metadata.json"))
+            if not metas:
+                continue
+            meta = {
+                "job_id": job_id,
+                "created_at": os.path.getmtime(job_dir),
+                "title": os.path.basename(metas[0]).replace("_metadata.json", ""),
+                "status": "completed",
+                "stage": "done",
+                "source_type": "upload",
+            }
+        live = jobs.get(job_id)
+        status = meta.get("status") or "completed"
+        stage = meta.get("stage") or "queued"
+        logs_tail = list(meta.get("logs_tail") or [])
+        error = meta.get("error")
+        clips_count = int(meta.get("clips_count") or 0)
+        if live is not None:
+            status = _presented_status(job_id, live)
+            stage = live.get("attempt_stage") or stage
+            raw_logs = list(live.get("logs") or [])
+            logs_tail = list(_visible_logs(raw_logs)[-8:])
+            if status == "failed":
+                error = _job_error_text(raw_logs)[-1000:]
+            res = live.get("result") or {}
+            if res.get("clips") is not None:
+                clips_count = len(res.get("clips") or [])
+        artifacts = _attempt_artifacts(job_id, meta)
+        if not clips_count and artifacts.get("analysis"):
+            clips_count = artifacts.get("clips", 0)
+        title = (meta.get("title") or meta.get("source_video")
+                 or meta.get("input_name") or meta.get("url") or "Video")
+        result.append({
+            "job_id": job_id,
+            "title": title,
+            "source_type": meta.get("source_type") or "url",
+            "url": meta.get("url"),
+            "input_name": meta.get("input_name"),
+            "created_at": meta.get("created_at") or os.path.getmtime(job_dir),
+            "updated_at": meta.get("updated_at") or meta.get("finished_at") or meta.get("created_at"),
+            "status": status,
+            "stage": stage,
+            "error": error,
+            "clips_count": clips_count,
+            "retry_of": meta.get("retry_of"),
+            "last_retry_job_id": meta.get("last_retry_job_id"),
+            "artifacts": artifacts,
+            "logs_tail": logs_tail[-8:],
+        })
+    result.sort(key=lambda a: float(a.get("updated_at") or a.get("created_at") or 0),
+                reverse=True)
+    return {"attempts": result[:100]}
+
+
+@app.post("/api/attempts/{job_id}/retry")
+async def retry_attempt_endpoint(job_id: str, request: Request):
+    """Start a new attempt from an existing job directory, reusing the source
+    video, transcript and (when already picked) the clips from the AI pass."""
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    api_key = await resolve_gemini(request)
+    if not api_key and not (llm_backend.active() and not BILLING_ENABLED):
+        raise gemini_missing_error()
+    old = _read_attempt(job_id)
+    if old is None:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+    live = jobs.get(job_id)
+    if live is not None and _presented_status(job_id, live) in ("queued", "processing"):
+        raise HTTPException(status_code=409, detail="This attempt is still running.")
+    old_dir = os.path.join(OUTPUT_DIR, job_id)
+    if not os.path.isdir(old_dir):
+        raise HTTPException(status_code=404, detail="This attempt's folder no longer exists.")
+    source_path = _attempt_find_source(job_id, old)
+    if not source_path or not os.path.isfile(source_path):
+        raise HTTPException(status_code=400,
+                            detail="No source video was found for this attempt to retry.")
+
+    new_job_id = str(uuid.uuid4())
+    new_dir = os.path.join(OUTPUT_DIR, new_job_id)
+    _begin_job_dir(new_job_id)
+    os.makedirs(new_dir, exist_ok=True)
+    try:
+        basename = os.path.basename(source_path)
+        new_source = os.path.join(new_dir, basename)
+        try:
+            os.link(source_path, new_source)
+        except OSError:
+            shutil.copyfile(source_path, new_source)
+
+        dur = await asyncio.to_thread(_media_duration_seconds, new_source)
+        transcript = _attempt_extract_transcript(job_id)
+        transcript_file = None
+        if transcript:
+            transcript_file = os.path.join(new_dir, "source_transcript.json")
+            with open(transcript_file, "w") as f:
+                json.dump(transcript, f)
+            if dur > 0:
+                with open(os.path.join(new_dir, ".transcript_checkpoint.json"), "w") as f:
+                    json.dump({"source": {"name": basename,
+                                          "duration": round(float(dur), 1)},
+                               "transcript": transcript}, f)
+        clips_payload = _attempt_clips_payload(job_id)
+        if clips_payload and clips_payload.get("shorts") and dur > 0:
+            with open(os.path.join(new_dir, ".clips_checkpoint.json"), "w") as f:
+                json.dump({"source": {"name": basename,
+                                      "duration": round(float(dur), 1)},
+                           "clips": clips_payload}, f)
+
+        cmd = [sys.executable, "-u", "main.py", "-i", new_source, "-o", new_dir]
+        if transcript_file:
+            cmd.extend(["--transcript", transcript_file])
+        output_format = old.get("output_format") or "auto"
+        if output_format and output_format != "auto":
+            cmd.extend(["--format", output_format])
+
+        env = child_env()
+        if api_key:
+            env["GEMINI_API_KEY"] = api_key
+        else:
+            env.pop("GEMINI_API_KEY", None)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        for k, v in (old.get("env_overrides") or {}).items():
+            if isinstance(k, str) and isinstance(v, str):
+                env[k] = v
+        for k in ("SOURCE_CAP_MINUTES", "MAX_SOURCE_MINUTES", "SOURCE_START_SECONDS",
+                  "LIGHT_SOURCE"):
+            env.pop(k, None)
+
+        now = time.time()
+        base_url = (os.environ.get("PUBLIC_API_URL", "").rstrip("/")
+                    or str(request.base_url).rstrip("/"))
+        jobs[new_job_id] = {
+            'status': 'queued',
+            'logs': _TimedLog([f"Job {new_job_id} queued (retry of {job_id})."]),
+            'cmd': cmd,
+            'env': env,
+            'output_dir': new_dir,
+            'attestation': {'acknowledged': True, 'source': 'retry', 'timestamp': now},
+            'user_id': None,
+            'reservation_id': None,
+            'watermark': False,
+            'partial': None,
+            'webhook_url': None,
+            'webhook_secret': None,
+            'base_url': base_url,
+            'user_plan': None,
+            'via_api_key': False,
+            'lane': _queue_mode.NORMAL,
+            'submitted_at': now,
+            'topup': False,
+        }
+        _write_attempt(new_job_id, {
+            "job_id": new_job_id,
+            "created_at": now,
+            "updated_at": now,
+            "source_type": old.get("source_type") or "url",
+            "url": old.get("url"),
+            "input_name": old.get("input_name"),
+            "title": old.get("title"),
+            "output_format": output_format,
+            "env_overrides": dict(old.get("env_overrides") or {}),
+            "status": "queued",
+            "stage": "queued",
+            "retry_of": job_id,
+            "source_video": basename,
+        })
+        _update_attempt(job_id, last_retry_job_id=new_job_id)
+        _end_job_dir(new_job_id)
+        _write_resume_manifest(new_job_id, cmd, 2, None, None, False,
+                               base_url=base_url, lane=_queue_mode.NORMAL,
+                               submitted_at=now, topup=False)
+        _enqueue_job(new_job_id, 2)
+        return {"job_id": new_job_id, "status": "queued", "retry_of": job_id}
+    except HTTPException:
+        _end_job_dir(new_job_id)
+        shutil.rmtree(new_dir, ignore_errors=True)
+        raise
+    except Exception as e:
+        _end_job_dir(new_job_id)
+        shutil.rmtree(new_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Could not retry: {e}")
+
+
 def _locate_source(job_id: str):
     """Find a job's source video on disk, or None.
 
@@ -7461,6 +7895,363 @@ def _signed_source_url(job_id: str) -> str:
         return f"/api/source/{job_id}"
     exp = int(time.time()) + SOURCE_URL_TTL_SECONDS
     return f"/api/source/{job_id}?exp={exp}&sig={_source_signature(job_id, exp)}"
+
+
+@app.delete("/api/clips/{job_id}/{clip_index}")
+async def delete_clip_endpoint(job_id: str, clip_index: int, request: Request):
+    """Self-host: delete one clip from a finished job (files + metadata) and
+    renumber the remaining clips so the index-based editor/endpoints stay
+    aligned with clip_{n} filenames."""
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    job = jobs.get(job_id)
+    if job is not None:
+        await _assert_job_owner(request, job)
+        if job.get('status') in ('queued', 'processing'):
+            raise HTTPException(status_code=409,
+                                detail="The job is still running; wait for it to finish before deleting clips.")
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+    if not json_files:
+        raise HTTPException(status_code=404, detail="Metadata not found")
+    lock = _rerender_locks.setdefault(job_id, asyncio.Lock())
+    async with lock:
+        with open(json_files[0], 'r') as f:
+            data = json.load(f)
+        clips = data.get('shorts') or []
+        if clip_index < 0 or clip_index >= len(clips):
+            raise HTTPException(status_code=404, detail="Clip not found")
+        base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
+        deleted_n = clip_index + 1
+        marker = re.compile(rf'(?P<pre>(?:^|_)clip_){deleted_n}(?P<post>\.mp4(?=\.|$))')
+        try:
+            names = sorted(os.listdir(output_dir))
+        except OSError:
+            names = []
+        for name in names:
+            if marker.search(name):
+                try:
+                    os.remove(os.path.join(output_dir, name))
+                except OSError:
+                    pass
+        clips.pop(clip_index)
+
+        # Renumber the remaining clip files one step down (ascending order so a
+        # freed name is always the next target and no rename collides).
+        rename_map = {}
+        for new_idx in range(clip_index, len(clips)):
+            old_n = new_idx + 2
+            new_n = new_idx + 1
+            old_pat = re.compile(rf'(?P<pre>(?:^|_)clip_){old_n}(?P<post>\.mp4(?=\.|$))')
+            try:
+                current_names = sorted(os.listdir(output_dir))
+            except OSError:
+                current_names = []
+            for name in current_names:
+                if not old_pat.search(name):
+                    continue
+                new_name = old_pat.sub(
+                    lambda m: f"{m.group('pre')}{new_n}{m.group('post')}", name)
+                if new_name == name:
+                    continue
+                old_path = os.path.join(output_dir, name)
+                new_path = os.path.join(output_dir, new_name)
+                if os.path.exists(new_path):
+                    continue
+                try:
+                    os.rename(old_path, new_path)
+                    rename_map[name] = new_name
+                except OSError:
+                    pass
+
+        def _remap(value):
+            if isinstance(value, dict):
+                return {k: _remap(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [_remap(v) for v in value]
+            if isinstance(value, str):
+                for old_name, new_name in rename_map.items():
+                    if value == old_name:
+                        return new_name
+                    if value.endswith('/' + old_name):
+                        return value[:-len(old_name)] + new_name
+            return value
+
+        clips = [_remap(c) for c in clips]
+        data['shorts'] = clips
+        write_json_atomic(json_files[0], data, indent=2)
+
+        result_clips = []
+        for i, clip in enumerate(clips):
+            entry = dict(clip)
+            url = entry.get('video_url')
+            if isinstance(url, str) and url.startswith('/videos/'):
+                filename = os.path.basename(url)
+                if os.path.isfile(os.path.join(output_dir, filename)):
+                    result_clips.append(entry)
+                    continue
+            filename = _canonical_clip_file(output_dir, base_name, i)
+            entry['video_url'] = f"/videos/{job_id}/{filename}"
+            result_clips.append(entry)
+
+        cost_analysis = data.get('cost_analysis')
+        if job is not None:
+            job['result'] = {'clips': result_clips, 'cost_analysis': cost_analysis}
+            job['ready_files'] = {}
+            try:
+                job['logs'].append(f"🗑️ Clip {deleted_n} deleted.")
+            except Exception:
+                pass
+        if _read_attempt(job_id) is not None:
+            _update_attempt(job_id, clips_count=len(clips))
+        return {
+            "success": True,
+            "deleted_index": clip_index,
+            "clips_remaining": len(clips),
+            "result": {"clips": result_clips, "cost_analysis": cost_analysis},
+        }
+
+
+@app.post("/api/clips/{job_id}/{clip_index}/reviewed")
+async def set_clip_reviewed_endpoint(job_id: str, clip_index: int, request: Request):
+    """Self-host: mark/unmark one clip as reviewed and persist it in metadata."""
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    job = jobs.get(job_id)
+    if job is not None:
+        await _assert_job_owner(request, job)
+        if job.get('status') in ('queued', 'processing'):
+            raise HTTPException(status_code=409,
+                                detail="The job is still running; wait for it to finish before marking clips.")
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+    if not json_files:
+        raise HTTPException(status_code=404, detail="Metadata not found")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    reviewed = bool(body.get("reviewed", True)) if isinstance(body, dict) else True
+    lock = _rerender_locks.setdefault(job_id, asyncio.Lock())
+    async with lock:
+        with open(json_files[0], 'r') as f:
+            data = json.load(f)
+        clips = data.get('shorts') or []
+        if clip_index < 0 or clip_index >= len(clips):
+            raise HTTPException(status_code=404, detail="Clip not found")
+        clip = clips[clip_index]
+        if reviewed:
+            clip['reviewed'] = True
+        else:
+            clip.pop('reviewed', None)
+        data['shorts'] = clips
+        write_json_atomic(json_files[0], data, indent=2)
+        base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
+        result_clips = []
+        for i, c in enumerate(clips):
+            entry = dict(c)
+            url = entry.get('video_url')
+            if isinstance(url, str) and url.startswith('/videos/'):
+                filename = os.path.basename(url)
+                if os.path.isfile(os.path.join(output_dir, filename)):
+                    result_clips.append(entry)
+                    continue
+            filename = _canonical_clip_file(output_dir, base_name, i)
+            entry['video_url'] = f"/videos/{job_id}/{filename}"
+            result_clips.append(entry)
+        cost_analysis = data.get('cost_analysis')
+        if job is not None:
+            job['result'] = {'clips': result_clips, 'cost_analysis': cost_analysis}
+        return {
+            "success": True,
+            "clip_index": clip_index,
+            "reviewed": reviewed,
+            "result": {"clips": result_clips, "cost_analysis": cost_analysis},
+        }
+
+
+_manual_jobs: Dict[str, dict] = {}
+_manual_tasks: set = set()
+
+
+@app.post("/api/manual/clips")
+async def start_manual_clips_endpoint(request: Request):
+    """Self-host: download a YouTube video (or reuse the source cache) and cut
+    exact raw clips from a manual list of start/end/name rows."""
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Request body is not valid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    url = str(body.get("url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="YouTube URL is required.")
+    from security_utils import assert_public_url, UnsafeURLError
+    try:
+        await asyncio.to_thread(assert_public_url, url)
+    except UnsafeURLError as e:
+        raise HTTPException(status_code=400, detail=f"This URL can't be processed: {e}")
+    from yt_clients import youtube_non_video_reason
+    reason = youtube_non_video_reason(url)
+    if reason:
+        raise HTTPException(status_code=400, detail=f"This link is {reason}.")
+    try:
+        normalized = manual_clips_jobs.prepare_manual_request(
+            body.get("prefix") or "", body.get("clips"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    job_id = str(uuid.uuid4())
+    job_dir = os.path.join(OUTPUT_DIR, job_id)
+    _begin_job_dir(job_id)
+    os.makedirs(job_dir, exist_ok=True)
+    state = manual_clips_jobs.new_manual_state(
+        job_id, url, normalized["prefix"], normalized["clips"])
+    manual_clips_jobs.write_manual_state(job_dir, state)
+    _manual_jobs[job_id] = state
+
+    async def _runner():
+        try:
+            await asyncio.to_thread(manual_clips_jobs.run_manual_job_sync, state, job_dir)
+        finally:
+            _end_job_dir(job_id)
+
+    task = asyncio.create_task(_runner())
+    _manual_tasks.add(task)
+    task.add_done_callback(_manual_tasks.discard)
+    return {"job_id": job_id, "state": state}
+
+
+@app.get("/api/manual/status/{job_id}")
+async def get_manual_status_endpoint(job_id: str):
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    state = _manual_jobs.get(job_id)
+    if state is None:
+        state = manual_clips_jobs.read_manual_state(os.path.join(OUTPUT_DIR, job_id))
+    if state is None:
+        raise HTTPException(status_code=404, detail="Manual clip job not found")
+    return state
+
+
+@app.get("/api/manual/jobs")
+async def list_manual_jobs_endpoint():
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    jobs_out = manual_clips_jobs.list_manual_states(OUTPUT_DIR, limit=20)
+    for item in jobs_out:
+        live = _manual_jobs.get(item.get("job_id"))
+        if live is not None:
+            item.update(live)
+    return {"jobs": jobs_out}
+
+
+@app.post("/api/manual/open-folder")
+async def open_manual_folder_endpoint(request: Request):
+    """Ask the host file manager to open the clips/VODs folder through the
+    folder-bridge watcher; if it is not running, tell the UI to open the web
+    folder listing instead."""
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    kind = str(body.get("kind") or "").strip().lower() if isinstance(body, dict) else ""
+    if kind not in ("clips", "vods"):
+        raise HTTPException(status_code=400, detail="kind must be clips or vods")
+    target = (manual_clips_jobs.clips_dir() if kind == "clips"
+              else manual_clips_jobs.vods_dir())
+    if not target:
+        env_name = "CLIPS_DIR" if kind == "clips" else "VODS_DIR"
+        raise HTTPException(status_code=400,
+                            detail=f"{env_name} is not configured.")
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as e:
+        raise HTTPException(status_code=500,
+                            detail=f"Could not create {kind} folder: {e}")
+    bridge = (os.environ.get("OPEN_FOLDER_BRIDGE") or
+              os.path.join(os.path.dirname(target), ".open-folder-request"))
+    beat = os.path.join(os.path.dirname(bridge), ".open-folder-watcher.beat")
+    alive = False
+    try:
+        alive = (os.path.isfile(beat)
+                 and time.time() - os.path.getmtime(beat) < 5)
+    except OSError:
+        alive = False
+    if alive:
+        try:
+            tmp = bridge + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(kind + "\n")
+            os.replace(tmp, bridge)
+            return {"ok": True, "mode": "os", "path": target}
+        except OSError:
+            pass
+    return {"ok": False, "mode": "browser", "path": target}
+
+
+def _manual_folder_target(kind):
+    if kind not in ("clips", "vods"):
+        raise HTTPException(status_code=404, detail="Folder not found")
+    target = (manual_clips_jobs.clips_dir() if kind == "clips"
+              else manual_clips_jobs.vods_dir())
+    if not target:
+        raise HTTPException(status_code=404, detail="Folder not configured")
+    return target
+
+
+@app.get("/api/manual/folder/{kind}", response_class=HTMLResponse)
+async def manual_folder_page(kind: str):
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    target = _manual_folder_target(kind)
+    from html import escape
+    from urllib.parse import quote
+    rows = []
+    try:
+        names = sorted(
+            (n for n in os.listdir(target)
+             if not n.startswith(".") and n.lower().endswith(".mp4")),
+            key=lambda n: os.path.getmtime(os.path.join(target, n)),
+            reverse=True,
+        )
+    except OSError:
+        names = []
+    for name in names:
+        p = os.path.join(target, name)
+        try:
+            size = os.path.getsize(p)
+            mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
+        except OSError:
+            continue
+        rows.append(
+            f'<li><a href="/api/manual/file/{kind}/{quote(name)}" download="{escape(name)}">'
+            f'{escape(name)}</a> <span>{size / 1024 / 1024:.1f} MB · {mtime}</span></li>'
+        )
+    body = "".join(rows) or "<p>No MP4 files here yet.</p>"
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<title>OpenShorts · {escape(kind)} folder</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0b0d12;color:#e8e6e3;margin:2rem}}
+a{{color:#e6b566}} li{{margin:.6rem 0}} span{{color:#888;font-size:.8rem;margin-left:.5rem}}
+code{{background:#1b1f27;padding:.2rem .4rem;border-radius:6px}}</style></head>
+<body><h1>{escape(kind)} folder</h1><p><code>{escape(target)}</code></p>
+<ul>{body}</ul></body></html>"""
+
+
+@app.get("/api/manual/file/{kind}/{filename}")
+async def manual_folder_file(kind: str, filename: str):
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    target = _manual_folder_target(kind)
+    safe = os.path.basename(filename)
+    path = os.path.join(target, safe)
+    if not safe or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(path, media_type="video/mp4", filename=safe)
 
 
 @app.get("/api/source-url/{job_id}")

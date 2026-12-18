@@ -54,18 +54,29 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const [clipMaxSeconds, setClipMaxSeconds] = useState('');
     // Auto-hook: burn the AI hook text into every clip. On by default; the
     // choice persists so turning it off sticks across sessions.
+    // Default off: raw cuts without burned hooks/titles; opt in per session.
     const [autoHook, setAutoHook] = useState(() => {
-        try { return localStorage.getItem('os_auto_hook') !== '0'; } catch { return true; }
+        try { return localStorage.getItem('os_auto_hook_v2') === '1'; } catch { return false; }
     });
     const [autoHookStyle, setAutoHookStyle] = useState(() => {
         // v2 key: the default became 'pill'; an old saved 'classic' was just the old default.
         try { return localStorage.getItem('os_auto_hook_style_v2') || 'pill'; } catch { return 'pill'; }
+    });
+    // Burned captions are opt-in: default off so clips stay raw unless the
+    // creator turns them on for this session.
+    const [captions, setCaptions] = useState(() => {
+        try { return localStorage.getItem('os_captions_v2') === '1'; } catch { return false; }
     });
     // Layout: 'auto' lets the AI pick per video (server default); the others
     // force one on so a podcast host who knows what they uploaded doesn't
     // depend on the detector, and 'none' keeps the plain single crop.
     const [layout, setLayout] = useState(() => {
         try { return localStorage.getItem('os_layout') || 'auto'; } catch { return 'auto'; }
+    });
+    // Optional editorial brief for the AI clip picker. Empty = use the
+    // server's configured CLIP_CUSTOM_INSTRUCTIONS default.
+    const [customInstructions, setCustomInstructions] = useState(() => {
+        try { return localStorage.getItem('os_custom_instructions') || ''; } catch { return ''; }
     });
     const infoRef = useRef(null);
 
@@ -101,6 +112,9 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     setYoutubeUrlEnabled(false);
                     setMode('file');
                 }
+                if (cfg && cfg.clipCustomInstructions) {
+                    setCustomInstructions((prev) => (prev.trim() ? prev : cfg.clipCustomInstructions));
+                }
             })
             .catch(() => {});
     }, []);
@@ -129,14 +143,18 @@ export default function MediaInput({ onProcess, isProcessing }) {
             clipMaxSeconds: clipMaxSeconds || null,
             autoHook,
             autoHookStyle,
+            captions,
             layout,
             sourceStart: range ? Math.round(range.start) : null,
             sourceEnd: range ? Math.round(range.end) : null,
+            customInstructions: customInstructions.trim() || null,
         };
         try {
-            localStorage.setItem('os_auto_hook', autoHook ? '1' : '0');
+            localStorage.setItem('os_auto_hook_v2', autoHook ? '1' : '0');
             localStorage.setItem('os_auto_hook_style_v2', autoHookStyle);
+            localStorage.setItem('os_captions_v2', captions ? '1' : '0');
             localStorage.setItem('os_layout', layout);
+            localStorage.setItem('os_custom_instructions', customInstructions.trim());
         } catch { /* ignore */ }
         if (mode === 'url' && url) {
             onProcess({ type: 'url', payload: url, acknowledged: true, outputFormat, ...advanced });
@@ -315,7 +333,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     >
                         <ChevronDown size={14} className={`transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
                         advanced options
-                        {(targetClips || clipMinSeconds || clipMaxSeconds || !autoHook) && (
+                        {(targetClips || clipMinSeconds || clipMaxSeconds || autoHook || captions || customInstructions.trim()) && (
                             <span className="text-brass">·</span>
                         )}
                     </button>
@@ -372,6 +390,19 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                     <option value="none">Single crop only</option>
                                 </select>
                             </div>
+                            <div className="col-span-1 sm:col-span-3 pt-3 sm:pt-1 border-t border-rule">
+                                <p className="eyebrow mb-1.5">clip focus · AI instructions</p>
+                                <textarea
+                                    value={customInstructions}
+                                    onChange={(e) => setCustomInstructions(e.target.value)}
+                                    rows={3}
+                                    placeholder="Example: prioritize the creator's random reactions (not the main story) and their funny or interesting comments. Leave blank to use the instructions configured on the server."
+                                    className="input-field resize-y text-xs leading-relaxed"
+                                />
+                                <p className="mt-1.5 text-[11px] leading-relaxed text-muted">
+                                    Appended to the Gemini prompts that pick which moments to clip. Leave blank to use the instructions configured on the server.
+                                </p>
+                            </div>
                             <div className="col-span-1 sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-3 sm:pt-1 border-t border-rule">
                                 <label className="flex items-center gap-2 text-xs text-ink2 cursor-pointer select-none">
                                     <input
@@ -381,6 +412,15 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                         className="w-4 h-4 shrink-0 accent-[var(--color-accent)] cursor-pointer"
                                     />
                                     auto hook titles on clips
+                                </label>
+                                <label className="flex items-center gap-2 text-xs text-ink2 cursor-pointer select-none">
+                                    <input
+                                        type="checkbox"
+                                        checked={captions}
+                                        onChange={(e) => setCaptions(e.target.checked)}
+                                        className="w-4 h-4 shrink-0 accent-[var(--color-accent)] cursor-pointer"
+                                    />
+                                    burn subtitles on clips
                                 </label>
                                 {autoHook && (
                                     <select

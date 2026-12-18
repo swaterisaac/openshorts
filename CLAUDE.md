@@ -138,3 +138,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - After every `git push`, wait for the commit's workflow and confirm it is green: `ci-wait` if available, or `gh run watch $(gh run list -c $(git rev-parse HEAD) -L1 --json databaseId -q ".[0].databaseId") --exit-status`.
 - If it is red: fix, push, check again. Never report the task as done with a red CI.
 - Every push to `main` redeploys the API; the dashboard app redeploys only when the push changes `dashboard/`. Batch small commits (tests, docs) with the next real change when possible.
+
+## Local fork context
+
+This checkout is a local fork with custom setup, routes and features. Read `AGENTS.md` in the repo root before changing anything.

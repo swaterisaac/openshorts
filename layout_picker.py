@@ -276,6 +276,7 @@ def pick(video_path, video_duration, frames=None):
         from google import genai
         from google.genai import types as genai_types
         import gemini_worker
+        import gemini_throttle
 
         frames = frames if frames is not None else sample_frames(video_path)
         if not frames:
@@ -285,6 +286,7 @@ def pick(video_path, video_duration, frames=None):
         client = genai.Client(api_key=api_key)
         parts = [genai_types.Part.from_bytes(data=b, mime_type="image/jpeg")
                  for b in frames]
+        gemini_throttle.wait()
         response = client.models.generate_content(
             model=model_name,
             contents=parts + [gemini_worker.LAYOUT_CHOICE_PROMPT],

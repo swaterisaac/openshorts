@@ -388,7 +388,13 @@ def build_transcript_windows(transcript_result, video_duration,
             "id": f"window_{window_index:03d}",
             "start": round(w_start, 3),
             "end": round(w_end, 3),
-            "text": " ".join(seg[2] for seg in segments[i:j + 1]),
+            # Prefix every line with its [start-end] seconds so the model can
+            # ground clip boundaries on the actual spoken lines instead of
+            # guessing the offset inside a 90s window.
+            "text": " ".join(
+                f"[{seg[0]:.1f}-{seg[1]:.1f}] {seg[2]}"
+                for seg in segments[i:j + 1]
+            ),
         })
         window_index += 1
 

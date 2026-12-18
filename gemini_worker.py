@@ -301,6 +301,14 @@ CLIP RULES:
 - Return only valid JSON.
 - Each clip must be {min_secs:g} to {max_secs:g} seconds long, in absolute seconds from the start of the source video.
 - Stay within the candidate window boundaries.
+- TIMESTAMP GROUNDING: every line inside a candidate window's text is prefixed
+  with its [start-end] seconds in absolute time. Use those exact timestamps to
+  choose the clip start/end. The clip MUST include every line that your hook,
+  title, description and why refer to: start 1-3 seconds before the first
+  relevant line and end 2-4 seconds after its payoff. Never describe words,
+  actions or a punchline that falls outside the returned [start, end]. If the
+  best exchange is longer than max_secs, choose the tightest range that still
+  contains setup + reaction/payoff (a coherent moment beats cutting mid-line).
 - THE 2-SECOND RULE: the clip MUST open on its strongest moment. If the first
   2 seconds would not stop a cold viewer from scrolling, move the start or skip the clip.
 - Start slightly before the hook and end slightly after the payoff when possible.
@@ -370,6 +378,22 @@ Return only:
   ]
 }}
 """
+
+
+def custom_instruction_block() -> str:
+    """Editorial direction for clip selection, configurable via env/UI.
+
+    Appended to the scoring and detail prompts (and the vision fallback) so an
+    operator can steer which moments get clipped without editing code.
+    """
+    raw = (os.environ.get("CLIP_CUSTOM_INSTRUCTIONS") or "").strip()
+    if not raw:
+        return ""
+    return (
+        "\n\nCREATOR'S EDITORIAL FOCUS (HIGHEST PRIORITY — overrides any conflicting rules above):\n"
+        + raw
+        + "\n"
+    )
 
 
 def _strip_code_fences(text: str) -> str:
@@ -619,9 +643,11 @@ def main() -> int:
         # placeholder for one: it ranks whatever it is given.
         fmt["min_clips"], fmt["max_clips"] = clip_count_targets(len(payload.get("windows") or []))
         fmt["min_secs"], fmt["max_secs"] = clip_duration_bounds()
-    prompt = template.format(**fmt)
+    prompt = template.format(**fmt) + custom_instruction_block()
 
     _log(f"🤖 Gemini worker request: mode={args.mode} strategy={args.strategy} model={model_name} items={len(payload.get('windows', []))}")
+    import gemini_throttle
+    gemini_throttle.wait()
     response = client.models.generate_content(
         model=model_name,
         contents=prompt,

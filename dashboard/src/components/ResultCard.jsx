@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles, Lock, X } from 'lucide-react';
+import { Download, Share2, AlertCircle, Loader2, Copy, Check, CheckCircle2, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles, Lock, X, Trash2, Maximize2 } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { apiFetch, QuotaError, openQuotaWall } from '../lib/api';
 import { platformOptions as buildPlatformOptions, defaultPlatformFlags, flagsFromList } from '../lib/socialPlatforms';
@@ -66,7 +66,9 @@ function normalizeViralityScore(raw) {
     return Math.max(1, Math.min(99, Math.round(scaled)));
 }
 
-export default function ResultCard({ clip, index, rank = null, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onScheduleWeek = null, onEditClip = null, onReframeClip = null, onModeChanged = null, onUpgrade = null }) {
+export default function ResultCard({ clip, index, rank = null, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onScheduleWeek = null, onEditClip = null, onReframeClip = null, onDeleteClip = null, onToggleReviewed = null, onOpenDetail = null, onModeChanged = null, onUpgrade = null }) {
+    const [deletingClip, setDeletingClip] = useState(false);
+    const [reviewingClip, setReviewingClip] = useState(false);
     const [showModal, setShowModal] = useState(false);
     // The "why" line is clamped to two lines so cards in a row stay level;
     // when it overflows, a hover (desktop) or tap (touch) shows the whole
@@ -97,6 +99,17 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
     const clipLocked = isFreeUser && displayRank >= freeDownloadLimit;
     const viralityScore = normalizeViralityScore(clip.predicted_score);
     const videoRef = React.useRef(null);
+    // Pause the media element when this card unmounts (e.g. the clip is
+    // deleted or the list re-indexes) so audio can never keep playing after
+    // the card is gone. Only pause: StrictMode runs this cleanup right after
+    // the first mount and detaching src there would blank the player.
+    useEffect(() => {
+        const el = videoRef.current;
+        return () => {
+            if (!el) return;
+            try { el.pause(); } catch (_) { /* ignore */ }
+        };
+    }, []);
     // Pristine base clip (no burned subtitles/hook), stable regardless of how
     // clip.video_url mutates after server edits. Used as the compositing base
     // for the Remotion preview so it never stacks subtitles over an already-
@@ -911,7 +924,15 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
     const durationReadout = formatDuration(clip);
 
     return (
-        <div className="card overflow-hidden flex flex-col md:flex-row group hover:border-rule2 transition-colors animate-fade md:min-h-[420px]" style={{ animationDelay: `${index * 0.1}s` }}>
+        <div
+            className={`card overflow-hidden flex flex-col md:flex-row group hover:border-rule2 transition-colors animate-fade md:min-h-[420px] ${onOpenDetail ? 'cursor-pointer' : ''}`}
+            style={{ animationDelay: `${index * 0.1}s` }}
+            onClick={(e) => {
+                if (!onOpenDetail) return;
+                if (e.target.closest('button,video,a,input,select,textarea,label,summary')) return;
+                onOpenDetail(index);
+            }}
+        >
             {/* Left: Video Preview — 9:16 column matching the fixed card height */}
             {/* A full-width 9:16 preview on a phone is ~640px tall on its own,
                 which pushed the title, captions and every action off-screen.
@@ -941,8 +962,16 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                         // Local /videos/ file gone (e.g. cleaned up after a reload) →
                         // fall back to the durable R2 copy for managed users. If the
                         // durable URL hasn't loaded yet, the effect above retries.
-                        if (durable?.url && currentVideoUrl !== durable.url) setCurrentVideoUrl(durable.url);
-                        else setVideoErrored(true);
+                        if (durable?.url && currentVideoUrl !== durable.url) {
+                            setCurrentVideoUrl(durable.url);
+                        } else if (originalVideoUrl && currentVideoUrl !== originalVideoUrl) {
+                            // Saved session still points at a removed derived file
+                            // (subtitled_/hooked_ rework): fall back to the clean cut.
+                            setCurrentVideoUrl(originalVideoUrl);
+                            setVideoErrored(false);
+                        } else {
+                            setVideoErrored(true);
+                        }
                     }}
                     onPlay={() => {
                         if (!hasPlayed) track('ClipPlayed', { props: { clip_index: index, clips: clipCount } });
@@ -958,6 +987,17 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                         }
                     }}
                 />
+                {onOpenDetail && (
+                    <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); onOpenDetail(index); }}
+                        title="Open clip details"
+                        aria-label="Open clip details"
+                        className="absolute top-3 right-3 z-10 p-2 rounded-full bg-black/70 text-ink hover:bg-black/90 transition-colors"
+                    >
+                        <Maximize2 size={14} />
+                    </button>
+                )}
                 <div className="absolute top-3 left-3 flex gap-2">
                     {/* Stays the clip's own number, not its rank: the cards are
                         ordered by score, but this is what the downloaded file
@@ -1102,35 +1142,61 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                     </div>
                 )}
 
-                {canSwitchMode && !isPro && clip.pro_suggested && (
-                    <button
-                        onClick={handleMode}
-                        disabled={isSwitchingMode}
-                        className="mb-3 w-full flex items-center gap-3 px-3 py-2.5 rounded-input border border-brass bg-brass/10 hover:bg-brass/20 text-left transition-colors disabled:opacity-70"
-                    >
-                        {isSwitchingMode
-                            ? <Loader2 size={20} className="animate-spin text-brass shrink-0" />
-                            : <Sparkles size={20} className="text-brass shrink-0" />}
-                        <span className="min-w-0">
-                            <span className="block text-sm font-semibold text-ink">
-                                {isSwitchingMode ? 'Rendering pro mode…' : 'Try pro mode on this clip'}
-                            </span>
-                            <span className="block text-[11px] leading-snug text-ink2">
-                                One person talking: tighter frame on the face, pauses cut, cinematic look. One click back to normal.
-                            </span>
-                        </span>
-                    </button>
-                )}
-                {canSwitchMode && (isPro || !clip.pro_suggested) && (
-                    <p className="mb-2 text-[11px] leading-snug text-muted">
-                        {isPro
-                            ? 'Pro mode is on: tighter frame on the face, pauses cut, cinematic look. You can switch back to normal any time.'
-                            : 'Pro mode is recommended only for podcasts and talking-head clips, where the picture is one person speaking.'}
-                    </p>
-                )}
+                {/* Actions Footer: only the essential clip actions */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-auto pt-4 border-t border-rule">
+                    {onToggleReviewed && (
+                        <button
+                            onClick={async () => {
+                                if (reviewingClip) return;
+                                setReviewingClip(true);
+                                setEditError('');
+                                try {
+                                    await onToggleReviewed(index, !clip.reviewed);
+                                } catch (e) {
+                                    setEditError(e?.detail || e?.message || 'Could not update reviewed state.');
+                                } finally {
+                                    setReviewingClip(false);
+                                }
+                            }}
+                            disabled={reviewingClip}
+                            title={clip.reviewed ? 'Mark as not reviewed' : 'Mark as reviewed'}
+                            className={clip.reviewed ? `${QUIET_BTN} border-ok/50 bg-ok/10 text-ok` : QUIET_BTN}
+                        >
+                            {reviewingClip
+                                ? <Loader2 size={16} className="animate-spin shrink-0" />
+                                : <CheckCircle2 size={16} className="shrink-0" />}
+                            {clip.reviewed ? 'reviewed' : 'mark reviewed'}
+                        </button>
+                    )}
 
-                {/* Actions Footer */}
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(104px,1fr))] gap-2 mt-auto pt-4 border-t border-rule">
+                    {onDeleteClip && (
+                        <button
+                            onClick={async () => {
+                                if (deletingClip) return;
+                                if (!window.confirm('Delete this clip? The file is removed and cannot be recovered.')) return;
+                                if (videoRef.current) {
+                                    try { videoRef.current.pause(); } catch (_) { /* ignore */ }
+                                }
+                                setDeletingClip(true);
+                                setEditError('');
+                                try {
+                                    await onDeleteClip(index, clip);
+                                } catch (e) {
+                                    setEditError(e?.detail || e?.message || 'Could not delete the clip.');
+                                    setDeletingClip(false);
+                                }
+                            }}
+                            disabled={deletingClip}
+                            title="Delete this clip"
+                            className={`${QUIET_BTN} text-danger hover:border-danger/50`}
+                        >
+                            {deletingClip
+                                ? <Loader2 size={16} className="animate-spin shrink-0" />
+                                : <Trash2 size={16} className="shrink-0" />}
+                            {deletingClip ? 'deleting…' : 'delete clip'}
+                        </button>
+                    )}
+
                     {onEditClip && (
                         <button
                             onClick={() => onEditClip(index)}
@@ -1141,74 +1207,6 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                         </button>
                     )}
 
-                    {onReframeClip && (
-                        <button
-                            onClick={() => onReframeClip(index)}
-                            className={QUIET_BTN}
-                        >
-                            <Crosshair size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
-                            reframing
-                        </button>
-                    )}
-
-                    {canSwitchMode && (
-                        <button
-                            onClick={handleMode}
-                            disabled={isSwitchingMode}
-                            title="Pro mode: tighter frame on the face, pauses cut, cinematic look. Recommended for podcasts and talking-head clips."
-                            className={!isPro && clip.pro_suggested
-                                ? 'btn-primary flex-col gap-1 py-2.5 sm:py-2 px-1 text-[11px] leading-none rounded-input whitespace-nowrap'
-                                : QUIET_BTN}
-                        >
-                            {isSwitchingMode
-                                ? <Loader2 size={16} className={`animate-spin shrink-0 ${!isPro && clip.pro_suggested ? '' : 'text-brass'}`} />
-                                : <Sparkles size={16} className={!isPro && clip.pro_suggested ? 'shrink-0' : `${isPro ? 'text-brass' : 'text-muted'} group-hover:text-brass transition-colors shrink-0`} />}
-                            {isSwitchingMode ? 'rendering…' : isPro ? 'normal mode' : 'pro mode'}
-                        </button>
-                    )}
-
-                    <button
-                        onClick={handleAutoEdit}
-                        disabled={isEditing}
-                        className={QUIET_BTN}
-                    >
-                        {isEditing ? <Loader2 size={16} className="animate-spin text-brass shrink-0" /> : <Wand2 size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />}
-                        {isEditing ? 'editing…' : 'auto edit'}
-                    </button>
-
-                    <button
-                        onClick={() => setShowSubtitleModal(true)}
-                        disabled={isSubtitling}
-                        className={QUIET_BTN}
-                    >
-                        {isSubtitling ? <Loader2 size={16} className="animate-spin text-brass shrink-0" /> : <Type size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />}
-                        {isSubtitling ? 'adding…' : 'subtitles'}
-                    </button>
-
-                    <button
-                        onClick={() => setShowHookModal(true)}
-                        disabled={isHooking}
-                        className={QUIET_BTN}
-                    >
-                        {isHooking ? <Loader2 size={16} className="animate-spin text-brass shrink-0" /> : <Wand2 size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />}
-                        {isHooking ? 'saving…' : 'edit hook'}
-                    </button>
-
-                    <button
-                        onClick={() => setShowTranslateModal(true)}
-                        disabled={isTranslating}
-                        className={QUIET_BTN}
-                    >
-                        {isTranslating ? <Loader2 size={16} className="animate-spin text-brass shrink-0" /> : <Languages size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />}
-                        {isTranslating ? 'translating…' : 'dub voice'}
-                    </button>
-
-                    <button
-                        onClick={() => setShowModal(true)}
-                        className="btn-primary flex-col gap-1 py-2.5 sm:py-2 px-1 text-[11px] leading-none rounded-input whitespace-nowrap"
-                    >
-                        <Share2 size={16} className="shrink-0" /> post
-                    </button>
                     <button
                         onClick={(e) => {
                             e.preventDefault();
@@ -1218,8 +1216,6 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                                 setShowWatermarkModal(true);
                                 return;
                             }
-                            // Free clips 1–2 carry a watermark — surface the upsell once
-                            // before the first download, then allow download.
                             if (isFreeUser && !watermarkNoticeDismissed(jobId)) {
                                 setWmModalLocked(false);
                                 setShowWatermarkModal(true);
@@ -1228,7 +1224,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                             downloadClip();
                         }}
                         title={clipLocked ? 'Unlock all clips in HD without watermark' : 'Download clip'}
-                        className={`${QUIET_BTN}${onEditClip ? ' col-span-2' : ''}${clipLocked ? ' border-brass/50 text-ink' : ''}`}
+                        className={`${QUIET_BTN}${clipLocked ? ' border-brass/50 text-ink' : ''}`}
                     >
                         {clipLocked ? (
                             <>
@@ -1243,35 +1239,6 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                         )}
                     </button>
                 </div>
-
-                {/* Subtle dismissible schedule nudge on the #1 clip before socials are linked */}
-                {displayRank === 0 && noAccountsConnected && !scheduleNudgeDismissed && (
-                    <div className="mt-2.5 flex items-center justify-between gap-2 rounded-input border border-brass/35 bg-brass/5 px-2.5 py-1.5 text-xs">
-                        <button
-                            type="button"
-                            onClick={() => {
-                                track('Clip1ScheduleNudgeClicked');
-                                if (onScheduleWeek) onScheduleWeek();
-                                else setShowModal(true);
-                            }}
-                            className="text-left text-ink hover:text-brass transition-colors font-medium flex items-center gap-1.5 min-w-0 truncate"
-                        >
-                            <Calendar size={13} className="text-brass shrink-0" />
-                            <span className="truncate">Schedule all clips this week →</span>
-                        </button>
-                        <button
-                            type="button"
-                            aria-label="dismiss schedule nudge"
-                            onClick={() => {
-                                setScheduleNudgeDismissed(true);
-                                try { localStorage.setItem('os_clip1_schedule_nudge_dismissed', '1'); } catch { /* ignore */ }
-                            }}
-                            className="p-0.5 text-muted hover:text-ink shrink-0"
-                        >
-                            <X size={13} />
-                        </button>
-                    </div>
-                )}
             </div>
 
             {/* Descriptions Modal */}

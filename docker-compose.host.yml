@@ -1,0 +1,82 @@
+# Local variant for machines where Docker's bridge network has no outbound
+# internet (the host uses network_mode: host for its containers).
+# Dashboard: http://localhost:5173  API: http://localhost:8000
+services:
+  backend:
+    build:
+      context: .
+      network: host
+    container_name: openshorts-backend
+    network_mode: host
+    user: "1000:1000"
+    environment:
+      HOME: /app
+      USER: isaac
+      LOGNAME: isaac
+      MPLCONFIGDIR: /tmp/matplotlib
+      # Egress via the physical interface, bypassing the Tailscale exit node
+      # (YouTube returns 403 for download URLs issued through it).
+      YTDLP_SOURCE_ADDRESS: 192.168.157.36
+      # Reuse downloaded sources/transcripts (keeps long videos from redoing work)
+      SOURCE_CACHE_DIR: /app/output/.cache
+      SOURCE_CACHE_HOURS: "168"
+      # Stay under the Gemini free tier (15 requests/min): global throttle + concurrency
+      GEMINI_RPM: "10"
+      LLM_CONCURRENCY: "2"
+      # Default raw clips: no burned captions or hook overlays unless requested.
+      AUTO_CAPTIONS: "0"
+      AUTO_HOOK: "0"
+      # Local folders for the manual downloader / cut clips.
+      VODS_DIR: /home/isaac/Vídeos/vods
+      CLIPS_DIR: /home/isaac/Vídeos/clips
+      OPEN_FOLDER_BRIDGE: /home/isaac/Vídeos/.open-folder-request
+      # Default editorial focus for the AI clip picker. Overridable from the
+      # dashboard's advanced options ("clip focus · AI instructions").
+      CLIP_CUSTOM_INSTRUCTIONS: |
+        TOP PRIORITY: clips must revolve around the CREATOR/STREAMER playing or reacting, NOT around the video/game's main story.
+        Pick only these two kinds of moments:
+        1) Spontaneous reactions from the creator to something completely random, unexpected, chaotic or off-script (bugs, glitches, weird physics, absurd NPC/enemy behavior, chat surprises, accidents, jumpscares, WTF moments). Identify them by the creator's reactions: short exclamations, laughter, yelling, swearing, "no way", "what", "wtf", "haha", "oh", "no way", "what is happening", etc.
+        2) The creator's own comments that are interesting, funny, a strong opinion/hot take, a witty remark, a joke, a personal story, or an insightful/direct comment to chat.
+        AVOID / HEAVILY PENALIZE (score < 25): dialogue between game characters, cutscenes, NPC conversations, main missions/plot, tutorials, narrative exposition, scripted roleplay, or any stretch where only story characters speak without a strong creator reaction or comment. Even if the scene is dramatic or "good", it is NOT what we want.
+        If you are torn between a main-story scene and a random creator reaction, always pick the random creator reaction.
+        Each clip must start just before the reaction or comment (1-3 s of enough context to understand it) and end after the punchline; never cut in the middle of the reaction. The transcript may mix game-character voices with the creator's voice: distinguish the creator's voice by direct reactions, humor, opinions and the way they talk to chat, and do not turn a conversation between characters into a clip.
+    volumes:
+      - .:/app
+      - /app/__pycache__
+      - ./output:/app/output
+      - /home/isaac/Vídeos:/home/isaac/Vídeos
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./dashboard
+      target: dev
+      network: host
+    container_name: openshorts-frontend
+    network_mode: host
+    environment:
+      VITE_PROXY_TARGET: http://localhost:8000
+      VITE_RENDER_TARGET: http://localhost:3100
+    volumes:
+      - ./dashboard:/app
+      - /app/node_modules
+    restart: unless-stopped
+    depends_on:
+      - backend
+
+  renderer:
+    build:
+      context: .
+      dockerfile: render-service/Dockerfile
+      network: host
+    container_name: openshorts-renderer
+    network_mode: host
+    volumes:
+      - ./output:/output
+    environment:
+      - REMOTION_BUNDLE_PATH=/app/remotion
+      - OUTPUT_DIR=/output
+      - PORT=3100
+    restart: unless-stopped
+    depends_on:
+      - backend

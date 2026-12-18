@@ -33,6 +33,8 @@ from google import genai
 from google.genai import types as genai_types
 
 import clean_twin
+import clip_timestamps
+import ytdlp_net
 import frame_sampler
 import gpu_decode
 import gemini_worker
@@ -1361,6 +1363,7 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
     try:
         with ssrf_guard.guarded():
             opts = {"quiet": True, "no_warnings": True, "proxy": proxy or "",
+                    "source_address": ytdlp_net.source_address(),
                     "format": light_source.window_format(720 if paid else 1080)}
             with yt_dlp.YoutubeDL(opts) as ydl:
                 res = ydl.process_ie_result(_copy.deepcopy(info), download=False)
@@ -1718,6 +1721,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             # "Download completed" line, errors and retries still print.
             'noprogress': True,
             'cookiefile': cookies_path if (cookies and cookies_path) else None,
+            'source_address': ytdlp_net.source_address(),
             'proxy': proxy, 'socket_timeout': 30, 'retries': 10, 'fragment_retries': 10,
             'nocheckcertificate': True, 'cachedir': False,
             # A `watch?v=X&list=...` link is the one video the user was
@@ -2884,6 +2888,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
 # is left in the job directory and picked up by the re-run instead of
 # transcribing again. Same shape and same validation as --transcript.
 TRANSCRIPT_CHECKPOINT = ".transcript_checkpoint.json"
+CLIPS_CHECKPOINT = ".clips_checkpoint.json"
 
 
 def _checkpoint_source_key(input_video, duration):
@@ -2903,6 +2908,50 @@ def save_transcript_checkpoint(output_dir, transcript, input_video, duration):
             json.dump(payload, f)
     except Exception as e:
         print(f"⚠️ Could not save transcript checkpoint: {e}")
+
+
+def save_clips_checkpoint(output_dir, clips_data, input_video, duration):
+    """Best effort: keep the AI-picked clips so a retry after a render failure
+    does not spend Gemini quota again."""
+    try:
+        payload = {"source": _checkpoint_source_key(input_video, duration),
+                   "clips": clips_data}
+        with open(os.path.join(output_dir, CLIPS_CHECKPOINT), "w") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        print(f"⚠️ Could not save clips checkpoint: {e}")
+
+
+def load_clips_checkpoint(output_dir, input_video, duration):
+    """The clips an interrupted run already picked for THIS source, or None."""
+    path = os.path.join(output_dir, CLIPS_CHECKPOINT)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            payload = json.load(f)
+        source = payload.get("source") or {}
+        expected = _checkpoint_source_key(input_video, duration)
+        if source.get("name") != expected["name"] \
+                or abs(float(source.get("duration", -1)) - expected["duration"]) > 0.5:
+            print("⏭️ Clips checkpoint belongs to another source — ignoring it.")
+            return None
+        clips = payload.get("clips") or {}
+        if not clips.get("shorts"):
+            raise ValueError("checkpoint has no clips")
+        return clips
+    except Exception as e:
+        print(f"⚠️ Ignoring unusable clips checkpoint ({e}).")
+        return None
+
+
+def clear_clips_checkpoint(output_dir):
+    try:
+        os.remove(os.path.join(output_dir, CLIPS_CHECKPOINT))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"⚠️ Could not remove clips checkpoint: {e}")
 
 
 def load_transcript_checkpoint(output_dir, input_video, duration):
@@ -3138,11 +3187,13 @@ def _model_stage_call(client, model_name, prompt, schema):
         response_mime_type="application/json",
         response_schema=schema,
     )
-    max_attempts = 3
+    import gemini_throttle
+    max_attempts = 6
     for attempt in range(1, max_attempts + 1):
         try:
             if use_local:
                 return llm_backend.generate_json(prompt, schema, model=model_name)
+            gemini_throttle.wait()
             response = client.models.generate_content(model=model_name, contents=prompt, config=config)
             # Policy blocks are deterministic — retrying only burns quota and
             # time, and the user deserves the real reason instead of a generic
@@ -3174,7 +3225,10 @@ def _model_stage_call(client, model_name, prompt, schema):
                 'validation error'))
             if attempt == max_attempts or not transient:
                 raise
-            wait = 5 * (2 ** (attempt - 1))
+            if not use_local and ('429' in msg or 'RESOURCE_EXHAUSTED' in msg):
+                wait = 65
+            else:
+                wait = 5 * (2 ** (attempt - 1))
             who = "LLM server" if use_local else "Gemini"
             print(f"⚠️ {who} transient error (attempt {attempt}/{max_attempts}), retrying in {wait}s: {msg[:150]}")
             time.sleep(wait)
@@ -3301,7 +3355,8 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         def _score_prompt(ws):
             return gemini_worker.SCORE_PROMPT_TEMPLATE.format(
                 video_duration=video_duration, language=language,
-                windows_json=json.dumps(_payload(ws), ensure_ascii=False))
+                windows_json=json.dumps(_payload(ws), ensure_ascii=False)) \
+                + gemini_worker.custom_instruction_block()
 
         try:
             llm_workers = max(1, int(os.environ.get(
@@ -3362,7 +3417,8 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
                     video_duration=video_duration, language=language,
                     min_clips=lo, max_clips=hi,
                     min_secs=min_secs, max_secs=max_secs,
-                    windows_json=json.dumps(_payload(ws), ensure_ascii=False))
+                    windows_json=json.dumps(_payload(ws), ensure_ascii=False)) \
+                    + gemini_worker.custom_instruction_block()
             return build
 
         shorts = []
@@ -3580,11 +3636,14 @@ def _visual_pass(client, model_name, video_path, duration, language,
         prompt = gemini_worker.VISUAL_PROMPT_TEMPLATE.format(
             video_duration=duration, language=language,
             min_clips=min_clips, max_clips=max_clips,
-            min_secs=min_secs, max_secs=max_secs) + (hint or "")
+            min_secs=min_secs, max_secs=max_secs) + (hint or "") \
+            + gemini_worker.custom_instruction_block()
         config = genai_types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=gemini_worker.VisualResponse,
         )
+        import gemini_throttle
+        gemini_throttle.wait()
         response = client.models.generate_content(
             model=model_name, contents=[file_upload, prompt], config=config)
         gemini_worker.raise_if_blocked(response)
@@ -4125,10 +4184,17 @@ if __name__ == '__main__':
                 and transcript is early_state["transcript"]):
             print("♻️ Using the clips Gemini picked while the video downloaded.")
             clips_data = early_clips
+        elif (clips_data := load_clips_checkpoint(output_dir, input_video, duration)):
+            print(f"♻️ Reusing {len(clips_data.get('shorts') or [])} clips picked by AI "
+                  "from the interrupted run — skipping Gemini analysis.")
         elif transcript is not None:
             clips_data = get_viral_clips(transcript, duration, viewer_clips=viewer_clips)
         else:
             clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips)
+
+        if clips_data and 'shorts' in clips_data:
+            clips_data = clip_timestamps.annotate_clip_start_times(clips_data)
+            save_clips_checkpoint(output_dir, clips_data, input_video, duration)
 
         if not clips_data or 'shorts' not in clips_data:
             # Deliberately fail instead of reframing the whole video: that path
@@ -4610,6 +4676,7 @@ if __name__ == '__main__':
     # The job finished: a later run in this directory must transcribe afresh.
     if not args.skip_analysis:
         clear_transcript_checkpoint(output_dir)
+        clear_clips_checkpoint(output_dir)
 
     total_time = time.time() - script_start_time
     print(f"\n⏱️  Total execution time: {total_time:.2f}s")
