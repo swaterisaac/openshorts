@@ -132,12 +132,16 @@ def prepare_manual_request(prefix, clips):
     return {"prefix": str(prefix or "").strip(), "clips": normalized}
 
 
-def new_manual_state(job_id, url, prefix, clips):
+def new_manual_state(job_id, url, prefix, clips, source_kind="url",
+                     source_name=None, source_file=None):
     now = time.time()
     return {
         "job_id": job_id,
         "kind": "manual",
         "url": url,
+        "source_kind": source_kind,
+        "source_name": source_name,
+        "source_file": source_file,
         "prefix": prefix,
         "title": None,
         "status": "queued",
@@ -149,6 +153,51 @@ def new_manual_state(job_id, url, prefix, clips):
         "updated_at": now,
         "finished_at": None,
     }
+
+
+def resolve_vod_path(filename):
+    """Return the absolute path of an MP4 in VODS_DIR, rejecting traversal."""
+    raw = str(filename or "").strip()
+    vdir = vods_dir()
+    if not vdir:
+        raise ValueError("VODS_DIR is not configured.")
+    if not raw or os.path.basename(raw) != raw or not raw.lower().endswith(".mp4"):
+        raise ValueError("Choose a valid MP4 from the VODs folder.")
+    path = os.path.join(vdir, raw)
+    if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        raise ValueError("The selected VOD no longer exists in the VODs folder.")
+    return path
+
+
+def list_vods(limit=200):
+    """List MP4 files in VODS_DIR with size, mtime and duration."""
+    vdir = vods_dir()
+    if not vdir or not os.path.isdir(vdir):
+        return []
+    items = []
+    try:
+        names = [
+            n for n in os.listdir(vdir)
+            if not n.startswith(".") and n.lower().endswith(".mp4")
+        ]
+    except OSError:
+        return []
+    for name in sorted(names):
+        path = os.path.join(vdir, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not os.path.isfile(path) or st.st_size <= 0:
+            continue
+        items.append({
+            "name": name,
+            "size_bytes": st.st_size,
+            "mtime": st.st_mtime,
+            "duration": _probe_duration(path) or None,
+        })
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items[:limit]
 
 
 def write_manual_state(job_dir, state):
@@ -429,10 +478,32 @@ def run_manual_job_sync(state, job_dir):
         _log(job_dir, state, message)
 
     try:
-        state["status"] = "downloading"
-        state["stage"] = "download"
+        source_kind = state.get("source_kind") or ("url" if state.get("url") else "vod")
         log("Starting manual clip job…")
-        source_path, title = _fetch_source(state["url"], job_dir, log)
+        if source_kind == "url":
+            state["status"] = "downloading"
+            state["stage"] = "download"
+            source_path, title = _fetch_source(state["url"], job_dir, log)
+        elif source_kind == "upload":
+            state["status"] = "cutting"
+            state["stage"] = "cut"
+            source_path = os.path.join(job_dir, state.get("source_file") or "source.mp4")
+            if not os.path.isfile(source_path) or os.path.getsize(source_path) <= 0:
+                raise RuntimeError("The uploaded video file is missing.")
+            title = os.path.splitext(state.get("source_name") or "local video")[0]
+            dims = _probe_dimensions(source_path)
+            log(f"Using uploaded file: {state.get('source_name') or os.path.basename(source_path)}"
+                + (f" ({dims})" if dims else ""))
+        elif source_kind == "vod":
+            state["status"] = "cutting"
+            state["stage"] = "cut"
+            source_path = resolve_vod_path(state.get("source_name"))
+            title = os.path.splitext(state["source_name"])[0]
+            dims = _probe_dimensions(source_path)
+            log(f"Using local VOD: {state['source_name']}"
+                + (f" ({dims})" if dims else ""))
+        else:
+            raise RuntimeError(f"Unknown source kind: {source_kind}")
         state["title"] = title
         state["source_video"] = os.path.basename(source_path)
         log(f"Source ready: {title}")

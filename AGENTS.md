@@ -143,14 +143,21 @@ Routing was separated instead of one central `/app` view:
 ### 6. Manual Clips (manual timestamp cutter)
 - New section **Manual Clips** (`#/manual-clips`,
   `dashboard/src/components/ManualClipsTab.jsx`).
-- Workflow: paste YouTube URL, optional prefix (e.g. `GTAVI-1_`), rows of
-  Start/End/Name. Output filename is `<prefix><name>.mp4`. Times accept seconds,
-  `MM:SS`, `HH:MM:SS`.
+- Workflow: choose a source (upload a local video file, pick an MP4 from the
+  VODs folder, or paste a YouTube URL), optional prefix (e.g. `GTAVI-1_`),
+  rows of Start/End/Name. Output filename is `<prefix><name>.mp4`. Times accept
+  seconds, `MM:SS`, `HH:MM:SS`.
 - Backend module `manual_clips_jobs.py`; job state in `output/<job_id>/.manual.json`.
 - Endpoints (self-host only):
-  - `POST /api/manual/clips` — start job
+  - `POST /api/manual/clips` — start job. JSON body:
+    `{source_kind: "url", url, prefix, clips}` or
+    `{source_kind: "vod", vod_filename, prefix, clips}`;
+    multipart/form-data with `file`, `prefix` and JSON `clips` uploads a local
+    file (streamed into `output/<job_id>/source.mp4`, max `MANUAL_MAX_UPLOAD_GB`
+    / `UPLOADS_MAX_GB`, default 15 GB).
   - `GET /api/manual/status/{job_id}`
   - `GET /api/manual/jobs` — recent manual jobs
+  - `GET /api/manual/vods` — list MP4s in `VODS_DIR` (name, size, mtime, duration)
   - `POST /api/manual/open-folder` — request OS file-manager open
   - `GET /api/manual/folder/{clips|vods}` — HTML folder listing fallback
   - `GET /api/manual/file/{clips|vods}/{filename}` — file fallback

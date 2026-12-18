@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle, CheckCircle2, Clock, Download, Film, FolderOpen, Loader2, Plus,
-  RefreshCw, Scissors, Trash2, XCircle,
+  AlertTriangle, CheckCircle2, Clock, Download, Film, FolderOpen, HardDrive, Link2,
+  Loader2, Plus, RefreshCw, Scissors, Trash2, Upload, X, XCircle,
 } from 'lucide-react';
 import { apiFetch, apiJson } from '../lib/api';
 import { getApiUrl } from '../config';
@@ -13,6 +13,13 @@ const STATUS_LABEL = {
   completed: 'Completed',
   failed: 'Failed',
 };
+
+function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
+  if (n >= 1024 ** 2) return `${Math.round(n / 1024 ** 2)} MB`;
+  return `${Math.max(0, Math.round(n / 1024))} KB`;
+}
 
 function statusBadge(status) {
   if (status === 'completed') {
@@ -73,21 +80,32 @@ function ClipDownloads({ job }) {
 function JobCard({ job }) {
   const [showLogs, setShowLogs] = useState(false);
   const logs = job.logs || [];
+  const localSource = job.source_kind === 'upload'
+    ? `Uploaded file · ${job.source_name || 'video'}`
+    : job.source_kind === 'vod'
+      ? `VODs folder · ${job.source_name || 'VOD'}`
+      : null;
   return (
     <div className="card p-4 sm:p-5">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-ink truncate" title={job.title || job.url}>
-            {job.title || job.url || 'Manual clip job'}
+          <p className="text-sm font-medium text-ink truncate" title={job.title || job.source_name || job.url}>
+            {job.title || job.source_name || job.url || 'Manual clip job'}
           </p>
-          <a
-            href={job.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="block text-xs text-muted hover:text-brass truncate mt-0.5"
-          >
-            {job.url}
-          </a>
+          {localSource ? (
+            <p className="block text-xs text-muted truncate mt-0.5" title={job.source_name || ''}>
+              {localSource}
+            </p>
+          ) : job.url ? (
+            <a
+              href={job.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block text-xs text-muted hover:text-brass truncate mt-0.5"
+            >
+              {job.url}
+            </a>
+          ) : null}
           <p className="readout mt-1">
             {job.job_id ? job.job_id.slice(0, 8) : ''}
             {job.prefix ? ` · prefix: ${job.prefix}` : ''}
@@ -116,7 +134,14 @@ function JobCard({ job }) {
 
 export default function ManualClipsTab() {
   const nextId = useRef(2);
+  const fileInputRef = useRef(null);
+  const [sourceMode, setSourceMode] = useState('local'); // local | vods | url
   const [url, setUrl] = useState('');
+  const [file, setFile] = useState(null);
+  const [vods, setVods] = useState([]);
+  const [vodsConfigured, setVodsConfigured] = useState(true);
+  const [vodsLoading, setVodsLoading] = useState(false);
+  const [vodFile, setVodFile] = useState('');
   const [prefix, setPrefix] = useState('');
   const [rows, setRows] = useState([{ id: 1, start: '', end: '', name: '' }]);
   const [error, setError] = useState('');
@@ -135,13 +160,31 @@ export default function ManualClipsTab() {
     }
   }, []);
 
+  const loadVods = useCallback(async () => {
+    setVodsLoading(true);
+    try {
+      const data = await apiJson('/api/manual/vods');
+      const list = Array.isArray(data.files) ? data.files : [];
+      setVodsConfigured(data.configured !== false);
+      setVods(list);
+      setVodFile((prev) => (
+        prev && list.some((f) => f.name === prev) ? prev : (list[0]?.name || '')
+      ));
+    } catch (_) {
+      setVods([]);
+    } finally {
+      setVodsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     loadHistory().then((jobs) => {
       if (!cancelled && jobs.length > 0) setCurrentJob((prev) => prev || jobs[0]);
     });
+    loadVods();
     return () => { cancelled = true; };
-  }, [loadHistory]);
+  }, [loadHistory, loadVods]);
 
   const active = currentJob && ['queued', 'downloading', 'cutting'].includes(currentJob.status);
   useEffect(() => {
@@ -174,8 +217,16 @@ export default function ManualClipsTab() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
-    if (!url.trim()) {
+    if (sourceMode === 'url' && !url.trim()) {
       setError('Paste a YouTube URL.');
+      return;
+    }
+    if (sourceMode === 'vods' && !vodFile) {
+      setError('Choose a video from the VODs folder.');
+      return;
+    }
+    if (sourceMode === 'local' && !file) {
+      setError('Choose a local video file.');
       return;
     }
     const clips = rows.map((r) => ({
@@ -187,11 +238,26 @@ export default function ManualClipsTab() {
     }
     setSubmitting(true);
     try {
-      const res = await apiFetch('/api/manual/clips', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: url.trim(), prefix: prefix.trim(), clips }),
-      });
+      let res;
+      if (sourceMode === 'local') {
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('prefix', prefix.trim());
+        formData.append('clips', JSON.stringify(clips));
+        res = await apiFetch('/api/manual/clips', {
+          method: 'POST',
+          body: formData,
+        });
+      } else {
+        const payload = sourceMode === 'vods'
+          ? { source_kind: 'vod', vod_filename: vodFile, prefix: prefix.trim(), clips }
+          : { source_kind: 'url', url: url.trim(), prefix: prefix.trim(), clips };
+        res = await apiFetch('/api/manual/clips', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      }
       let data = {};
       try { data = await res.json(); } catch (_) { /* ignore */ }
       if (!res.ok) {
@@ -234,7 +300,7 @@ export default function ManualClipsTab() {
           <p className="eyebrow mb-1.5">MANUAL CLIPS</p>
           <h1 className="font-display lowercase text-2xl text-ink">Manual clips</h1>
           <p className="text-muted text-sm mt-2 max-w-2xl">
-            Paste a YouTube link and a list of start/end timestamps with names. The video is downloaded once (or reused from cache) and each cut is exported as raw MP4 (no subtitles, hooks or watermark).
+            Pick a local file, choose a video from the VODs folder, or paste a YouTube link, then list start/end timestamps with names. Each cut is exported as raw MP4 (no subtitles, hooks or watermark).
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -256,7 +322,10 @@ export default function ManualClipsTab() {
           </button>
           <button
             type="button"
-            onClick={() => { setRefreshing(true); loadHistory().finally(() => setRefreshing(false)); }}
+            onClick={() => {
+              setRefreshing(true);
+              Promise.all([loadHistory(), loadVods()]).finally(() => setRefreshing(false));
+            }}
             disabled={refreshing}
             className="btn-ghost px-3 py-2 text-xs"
             title="Refresh"
@@ -268,29 +337,138 @@ export default function ManualClipsTab() {
       </div>
 
       <form onSubmit={handleSubmit} className="card p-4 sm:p-6 mb-6 space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="sm:col-span-2">
-            <label className="eyebrow block mb-1.5" htmlFor="manual-url">YouTube URL</label>
-            <input
-              id="manual-url"
-              type="url"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=..."
-              className="input-field"
-            />
+        <div className="space-y-2">
+          <p className="eyebrow">Source video</p>
+          <div className="flex gap-4 sm:gap-6 border-b border-rule">
+            {[
+              { id: 'local', label: 'Upload file', Icon: Upload },
+              { id: 'vods', label: 'VODs folder', Icon: HardDrive },
+              { id: 'url', label: 'YouTube URL', Icon: Link2 },
+            ].map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setSourceMode(id)}
+                className={`flex items-center gap-2 pb-3 px-1 -mb-px border-b-2 text-sm lowercase whitespace-nowrap transition-colors ${sourceMode === id
+                  ? 'text-ink border-brass'
+                  : 'text-muted border-transparent hover:text-ink2'}`}
+              >
+                <Icon size={16} className={`hidden sm:block ${sourceMode === id ? 'text-brass' : ''}`} />
+                {label}
+              </button>
+            ))}
           </div>
-          <div>
-            <label className="eyebrow block mb-1.5" htmlFor="manual-prefix">Clip prefix (optional)</label>
-            <input
-              id="manual-prefix"
-              type="text"
-              value={prefix}
-              onChange={(e) => setPrefix(e.target.value)}
-              placeholder="GTAVI-1_"
-              className="input-field"
-            />
-          </div>
+
+          {sourceMode === 'local' && (
+            <div
+              className={`border-2 border-dashed rounded-card p-4 sm:p-5 text-center transition-colors ${file ? 'border-brass' : 'border-rule2 hover:border-brass'}`}
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const dropped = e.dataTransfer?.files?.[0];
+                if (dropped) setFile(dropped);
+              }}
+            >
+              <input
+                ref={fileInputRef}
+                id="manual-file"
+                type="file"
+                accept="video/*,.mp4,.mov,.mkv,.webm,.m4v"
+                className="hidden"
+                onChange={(e) => setFile(e.target.files?.[0] || null)}
+              />
+              {file ? (
+                <div className="flex items-center justify-center gap-3 text-ok min-w-0">
+                  <Upload size={18} className="shrink-0" />
+                  <span className="font-medium text-ink truncate" title={file.name}>{file.name}</span>
+                  <span className="text-xs text-muted shrink-0">{fmtBytes(file.size)}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFile(null);
+                      if (fileInputRef.current) fileInputRef.current.value = '';
+                    }}
+                    className="p-1 text-muted hover:text-ink hover:bg-paper3 rounded-full transition-colors"
+                    aria-label="Remove file"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 text-sm text-ink2 hover:text-brass transition-colors"
+                >
+                  <Upload size={16} /> Choose a local video file
+                  <span className="text-xs text-muted">(or drop it here)</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {sourceMode === 'vods' && (
+            <div>
+              {vodsLoading ? (
+                <p className="text-xs text-muted flex items-center gap-1.5 py-2">
+                  <Loader2 size={14} className="animate-spin" /> Loading VODs…
+                </p>
+              ) : !vodsConfigured ? (
+                <p className="text-xs text-muted py-2">VODS_DIR is not configured on the server.</p>
+              ) : vods.length === 0 ? (
+                <div className="flex flex-wrap items-center gap-3 text-xs text-muted py-2">
+                  <span>No MP4 files in the VODs folder yet.</span>
+                  <button type="button" onClick={() => openFolder('vods')} className="btn-ghost px-3 py-1.5 text-xs">
+                    <FolderOpen size={13} /> Open VODs folder
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <select
+                    id="manual-vod"
+                    value={vodFile}
+                    onChange={(e) => setVodFile(e.target.value)}
+                    className="input-field"
+                  >
+                    {vods.map((v) => (
+                      <option key={v.name} value={v.name}>
+                        {v.name}{v.duration ? ` — ${fmtClock(v.duration)}` : ''} · {fmtBytes(v.size_bytes)}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-muted mt-1.5">
+                    Read directly from the local VODs folder — no upload or download needed.
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+
+          {sourceMode === 'url' && (
+            <div>
+              <label className="sr-only" htmlFor="manual-url">YouTube URL</label>
+              <input
+                id="manual-url"
+                type="url"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://www.youtube.com/watch?v=..."
+                className="input-field"
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="max-w-xs">
+          <label className="eyebrow block mb-1.5" htmlFor="manual-prefix">Clip prefix (optional)</label>
+          <input
+            id="manual-prefix"
+            type="text"
+            value={prefix}
+            onChange={(e) => setPrefix(e.target.value)}
+            placeholder="GTAVI-1_"
+            className="input-field"
+          />
         </div>
 
         <div>

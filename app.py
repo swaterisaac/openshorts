@@ -8076,39 +8076,109 @@ _manual_tasks: set = set()
 
 @app.post("/api/manual/clips")
 async def start_manual_clips_endpoint(request: Request):
-    """Self-host: download a YouTube video (or reuse the source cache) and cut
-    exact raw clips from a manual list of start/end/name rows."""
+    """Self-host: cut exact raw clips from a manual list of start/end/name
+    rows. Source can be a YouTube link, a file picked in VODS_DIR, or an
+    uploaded local video file (multipart/form-data)."""
     if BILLING_ENABLED:
         raise HTTPException(status_code=404, detail="Not found")
+    content_type = request.headers.get("content-type", "")
+    upload = None
+    url = ""
+    source_kind = "url"
+    source_name = None
+    source_file = None
+    prefix_raw = ""
+    clips_raw = None
+    if "multipart/form-data" in content_type:
+        try:
+            form = await request.form()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Request form is not valid")
+        upload = form.get("file")
+        if upload is None or isinstance(upload, str):
+            raise HTTPException(status_code=400, detail="Video file is required.")
+        raw_clips = form.get("clips")
+        try:
+            clips_raw = json.loads(raw_clips) if isinstance(raw_clips, str) else raw_clips
+        except ValueError:
+            raise HTTPException(status_code=400, detail="clips must be valid JSON.")
+        prefix_raw = form.get("prefix") or ""
+        source_kind = "upload"
+        upload_name = os.path.basename(getattr(upload, "filename", "") or "video.mp4")
+        source_name = manual_clips_jobs._sanitize_part(upload_name, "video.mp4", max_len=160)
+        source_file = "source.mp4"
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Request body is not valid JSON")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        source_kind = str(body.get("source_kind") or "url").strip().lower()
+        prefix_raw = body.get("prefix") or ""
+        clips_raw = body.get("clips")
+        if source_kind == "url":
+            url = str(body.get("url") or "").strip()
+            if not url:
+                raise HTTPException(status_code=400, detail="YouTube URL is required.")
+            from security_utils import assert_public_url, UnsafeURLError
+            try:
+                await asyncio.to_thread(assert_public_url, url)
+            except UnsafeURLError as e:
+                raise HTTPException(status_code=400, detail=f"This URL can't be processed: {e}")
+            from yt_clients import youtube_non_video_reason
+            reason = youtube_non_video_reason(url)
+            if reason:
+                raise HTTPException(status_code=400, detail=f"This link is {reason}.")
+        elif source_kind == "vod":
+            source_name = str(body.get("vod_filename") or "").strip()
+            try:
+                manual_clips_jobs.resolve_vod_path(source_name)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        else:
+            raise HTTPException(status_code=400,
+                                detail="source_kind must be url, vod or upload.")
     try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Request body is not valid JSON")
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
-    url = str(body.get("url") or "").strip()
-    if not url:
-        raise HTTPException(status_code=400, detail="YouTube URL is required.")
-    from security_utils import assert_public_url, UnsafeURLError
-    try:
-        await asyncio.to_thread(assert_public_url, url)
-    except UnsafeURLError as e:
-        raise HTTPException(status_code=400, detail=f"This URL can't be processed: {e}")
-    from yt_clients import youtube_non_video_reason
-    reason = youtube_non_video_reason(url)
-    if reason:
-        raise HTTPException(status_code=400, detail=f"This link is {reason}.")
-    try:
-        normalized = manual_clips_jobs.prepare_manual_request(
-            body.get("prefix") or "", body.get("clips"))
+        normalized = manual_clips_jobs.prepare_manual_request(prefix_raw, clips_raw)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     job_id = str(uuid.uuid4())
     job_dir = os.path.join(OUTPUT_DIR, job_id)
     _begin_job_dir(job_id)
     os.makedirs(job_dir, exist_ok=True)
+    if source_kind == "upload":
+        max_gb = os.environ.get("MANUAL_MAX_UPLOAD_GB") or os.environ.get("UPLOADS_MAX_GB") or "15"
+        try:
+            limit_bytes = int(float(max_gb) * (1024 ** 3))
+        except ValueError:
+            limit_bytes = 15 * (1024 ** 3)
+        dest = os.path.join(job_dir, source_file)
+        size = 0
+        try:
+            with open(dest, "wb") as buffer:
+                while chunk := await upload.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File too large. Max size {max_gb}GB",
+                        )
+                    buffer.write(chunk)
+            if size <= 0:
+                raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+        except BaseException:
+            await asyncio.to_thread(shutil.rmtree, job_dir, True)
+            _end_job_dir(job_id)
+            raise
+        finally:
+            try:
+                await upload.close()
+            except Exception:
+                pass
     state = manual_clips_jobs.new_manual_state(
-        job_id, url, normalized["prefix"], normalized["clips"])
+        job_id, url, normalized["prefix"], normalized["clips"],
+        source_kind=source_kind, source_name=source_name, source_file=source_file)
     manual_clips_jobs.write_manual_state(job_dir, state)
     _manual_jobs[job_id] = state
 
@@ -8146,6 +8216,16 @@ async def list_manual_jobs_endpoint():
         if live is not None:
             item.update(live)
     return {"jobs": jobs_out}
+
+
+@app.get("/api/manual/vods")
+async def list_manual_vods_endpoint():
+    """List the MP4 files available in VODS_DIR for the Manual Clips source picker."""
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found")
+    vdir = manual_clips_jobs.vods_dir()
+    files = await asyncio.to_thread(manual_clips_jobs.list_vods)
+    return {"configured": bool(vdir), "dir": vdir, "files": files}
 
 
 @app.post("/api/manual/open-folder")
