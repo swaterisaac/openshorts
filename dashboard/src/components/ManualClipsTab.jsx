@@ -109,6 +109,7 @@ function JobCard({ job }) {
           <p className="readout mt-1">
             {job.job_id ? job.job_id.slice(0, 8) : ''}
             {job.prefix ? ` · prefix: ${job.prefix}` : ''}
+            {job.clean_audio ? ' · clean audio' : ''}
             {` · ${(job.clips || []).length} clip${(job.clips || []).length === 1 ? '' : 's'}`}
           </p>
         </div>
@@ -144,6 +145,9 @@ export default function ManualClipsTab() {
   const [vodsError, setVodsError] = useState('');
   const [vodFile, setVodFile] = useState('');
   const [prefix, setPrefix] = useState('');
+  const [cleanAudio, setCleanAudio] = useState(() => {
+    try { return localStorage.getItem('os_manual_clean_audio') === '1'; } catch { return false; }
+  });
   const [rows, setRows] = useState([{ id: 1, start: '', end: '', name: '' }]);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -253,14 +257,15 @@ export default function ManualClipsTab() {
         formData.append('file', file);
         formData.append('prefix', prefix.trim());
         formData.append('clips', JSON.stringify(clips));
+        formData.append('clean_audio', cleanAudio ? '1' : '0');
         res = await apiFetch('/api/manual/clips', {
           method: 'POST',
           body: formData,
         });
       } else {
         const payload = sourceMode === 'vods'
-          ? { source_kind: 'vod', vod_filename: vodFile, prefix: prefix.trim(), clips }
-          : { source_kind: 'url', url: url.trim(), prefix: prefix.trim(), clips };
+          ? { source_kind: 'vod', vod_filename: vodFile, prefix: prefix.trim(), clips, clean_audio: cleanAudio }
+          : { source_kind: 'url', url: url.trim(), prefix: prefix.trim(), clips, clean_audio: cleanAudio };
         res = await apiFetch('/api/manual/clips', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -489,6 +494,23 @@ export default function ManualClipsTab() {
             className="input-field"
           />
         </div>
+
+        <label className="flex items-start gap-2.5 cursor-pointer select-none max-w-2xl">
+          <input
+            type="checkbox"
+            checked={cleanAudio}
+            onChange={(e) => {
+              const next = e.target.checked;
+              setCleanAudio(next);
+              try { localStorage.setItem('os_manual_clean_audio', next ? '1' : '0'); } catch (_) { /* ignore */ }
+            }}
+            className="mt-0.5 accent-brass"
+          />
+          <span className="text-xs leading-relaxed">
+            <span className="text-ink2 font-medium">Clean audio</span>
+            <span className="text-muted"> — reduce white noise with a high-pass filter at 80 Hz and spectral denoise (afftdn). Output audio is 192 kbps AAC instead of 128 kbps.</span>
+          </span>
+        </label>
 
         <div>
           <div className="flex items-center justify-between gap-2 mb-2">

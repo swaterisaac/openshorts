@@ -8089,6 +8089,7 @@ async def start_manual_clips_endpoint(request: Request):
     source_file = None
     prefix_raw = ""
     clips_raw = None
+    clean_audio = False
     if "multipart/form-data" in content_type:
         try:
             form = await request.form()
@@ -8103,6 +8104,7 @@ async def start_manual_clips_endpoint(request: Request):
         except ValueError:
             raise HTTPException(status_code=400, detail="clips must be valid JSON.")
         prefix_raw = form.get("prefix") or ""
+        clean_audio = str(form.get("clean_audio") or "").strip().lower() in ("1", "true", "yes", "on")
         source_kind = "upload"
         upload_name = os.path.basename(getattr(upload, "filename", "") or "video.mp4")
         source_name = manual_clips_jobs._sanitize_part(upload_name, "video.mp4", max_len=160)
@@ -8117,6 +8119,7 @@ async def start_manual_clips_endpoint(request: Request):
         source_kind = str(body.get("source_kind") or "url").strip().lower()
         prefix_raw = body.get("prefix") or ""
         clips_raw = body.get("clips")
+        clean_audio = str(body.get("clean_audio") or "").strip().lower() in ("1", "true", "yes", "on")
         if source_kind == "url":
             url = str(body.get("url") or "").strip()
             if not url:
@@ -8178,7 +8181,8 @@ async def start_manual_clips_endpoint(request: Request):
                 pass
     state = manual_clips_jobs.new_manual_state(
         job_id, url, normalized["prefix"], normalized["clips"],
-        source_kind=source_kind, source_name=source_name, source_file=source_file)
+        source_kind=source_kind, source_name=source_name, source_file=source_file,
+        clean_audio=clean_audio)
     manual_clips_jobs.write_manual_state(job_dir, state)
     _manual_jobs[job_id] = state
 

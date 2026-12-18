@@ -18,6 +18,7 @@ import ytdlp_net
 from jsonfile import write_json_atomic
 
 MANUAL_STATE_FILE = ".manual.json"
+CLEAN_AUDIO_FILTER = "highpass=f=80,afftdn=nr=18:nf=-35:tn=1"
 
 
 def vods_dir():
@@ -133,7 +134,7 @@ def prepare_manual_request(prefix, clips):
 
 
 def new_manual_state(job_id, url, prefix, clips, source_kind="url",
-                     source_name=None, source_file=None):
+                     source_name=None, source_file=None, clean_audio=False):
     now = time.time()
     return {
         "job_id": job_id,
@@ -142,6 +143,7 @@ def new_manual_state(job_id, url, prefix, clips, source_kind="url",
         "source_kind": source_kind,
         "source_name": source_name,
         "source_file": source_file,
+        "clean_audio": bool(clean_audio),
         "prefix": prefix,
         "title": None,
         "status": "queued",
@@ -454,7 +456,7 @@ def _fetch_source(url, job_dir, on_log):
     return source_path, title
 
 
-def _cut_one(source, out_path, start, end, threads=4):
+def _cut_one(source, out_path, start, end, threads=4, clean_audio=False):
     duration = max(0.001, float(end) - float(start))
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
@@ -463,9 +465,12 @@ def _cut_one(source, out_path, start, end, threads=4):
         "-map", "0:v:0", "-map", "0:a:0?",
         "-c:v", "libx264", "-preset", "fast", "-crf", "17",
         "-threads", str(threads), "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k",
-        "-movflags", "+faststart", out_path,
     ]
+    if clean_audio:
+        cmd.extend(["-af", CLEAN_AUDIO_FILTER, "-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k"])
+    cmd.extend(["-movflags", "+faststart", out_path])
     proc = subprocess.run(cmd, capture_output=True, timeout=3600)
     if proc.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) <= 0:
         err = (proc.stderr or b"").decode(errors="ignore")[-300:].strip()
@@ -524,6 +529,8 @@ def run_manual_job_sync(state, job_dir):
         if cdir:
             os.makedirs(cdir, exist_ok=True)
         log(f"Cutting {len(clips)} clip(s)…")
+        if state.get("clean_audio"):
+            log(f"Clean audio enabled: {CLEAN_AUDIO_FILTER}")
         for clip in clips:
             log(f"Cutting clip {clip['index'] + 1}: {clip['name']} "
                 f"({clip['start']:.2f}s -> {clip['end']:.2f}s) -> {clip['filename']}")
@@ -535,6 +542,7 @@ def run_manual_job_sync(state, job_dir):
                     _cut_one, source_path,
                     os.path.join(cdir or job_dir, clip["filename"]),
                     clip["start"], clip["end"], 4,
+                    bool(state.get("clean_audio")),
                 ): clip
                 for clip in clips
             }

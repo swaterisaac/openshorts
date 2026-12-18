@@ -147,6 +147,11 @@ Routing was separated instead of one central `/app` view:
   VODs folder, or paste a YouTube URL), optional prefix (e.g. `GTAVI-1_`),
   rows of Start/End/Name. Output filename is `<prefix><name>.mp4`. Times accept
   seconds, `MM:SS`, `HH:MM:SS`.
+- Optional **Clean audio** checkbox (remembered in localStorage
+  `os_manual_clean_audio`): sends `clean_audio: true`, and each cut runs
+  `highpass=f=80,afftdn=nr=18:nf=-35:tn=1` with 192 kbps AAC output instead of
+  128 kbps (`manual_clips_jobs.CLEAN_AUDIO_FILTER`). Stored as `clean_audio` in
+  `.manual.json`.
 - Backend module `manual_clips_jobs.py`; job state in `output/<job_id>/.manual.json`.
 - Endpoints (self-host only):
   - `POST /api/manual/clips` — start job. JSON body:
