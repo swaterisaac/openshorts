@@ -141,6 +141,7 @@ export default function ManualClipsTab() {
   const [vods, setVods] = useState([]);
   const [vodsConfigured, setVodsConfigured] = useState(true);
   const [vodsLoading, setVodsLoading] = useState(false);
+  const [vodsError, setVodsError] = useState('');
   const [vodFile, setVodFile] = useState('');
   const [prefix, setPrefix] = useState('');
   const [rows, setRows] = useState([{ id: 1, start: '', end: '', name: '' }]);
@@ -162,6 +163,7 @@ export default function ManualClipsTab() {
 
   const loadVods = useCallback(async () => {
     setVodsLoading(true);
+    setVodsError('');
     try {
       const data = await apiJson('/api/manual/vods');
       const list = Array.isArray(data.files) ? data.files : [];
@@ -170,8 +172,9 @@ export default function ManualClipsTab() {
       setVodFile((prev) => (
         prev && list.some((f) => f.name === prev) ? prev : (list[0]?.name || '')
       ));
-    } catch (_) {
+    } catch (err) {
       setVods([]);
+      setVodsError(err?.message || 'Could not load the VODs folder.');
     } finally {
       setVodsLoading(false);
     }
@@ -185,6 +188,12 @@ export default function ManualClipsTab() {
     loadVods();
     return () => { cancelled = true; };
   }, [loadHistory, loadVods]);
+
+  // Re-list the VODs folder whenever the user opens that source tab, so a
+  // request that failed while the backend was restarting recovers on its own.
+  useEffect(() => {
+    if (sourceMode === 'vods') loadVods();
+  }, [sourceMode, loadVods]);
 
   const active = currentJob && ['queued', 'downloading', 'cutting'].includes(currentJob.status);
   useEffect(() => {
@@ -409,10 +418,17 @@ export default function ManualClipsTab() {
 
           {sourceMode === 'vods' && (
             <div>
-              {vodsLoading ? (
+              {vodsLoading && vods.length === 0 ? (
                 <p className="text-xs text-muted flex items-center gap-1.5 py-2">
                   <Loader2 size={14} className="animate-spin" /> Loading VODs…
                 </p>
+              ) : vodsError ? (
+                <div className="flex flex-wrap items-center gap-3 text-xs text-danger py-2">
+                  <span>Could not load the VODs folder: {vodsError}</span>
+                  <button type="button" onClick={loadVods} className="btn-ghost px-3 py-1.5 text-xs">
+                    <RefreshCw size={13} /> Retry
+                  </button>
+                </div>
               ) : !vodsConfigured ? (
                 <p className="text-xs text-muted py-2">VODS_DIR is not configured on the server.</p>
               ) : vods.length === 0 ? (
@@ -420,6 +436,9 @@ export default function ManualClipsTab() {
                   <span>No MP4 files in the VODs folder yet.</span>
                   <button type="button" onClick={() => openFolder('vods')} className="btn-ghost px-3 py-1.5 text-xs">
                     <FolderOpen size={13} /> Open VODs folder
+                  </button>
+                  <button type="button" onClick={loadVods} className="btn-ghost px-3 py-1.5 text-xs">
+                    <RefreshCw size={13} /> Refresh
                   </button>
                 </div>
               ) : (
