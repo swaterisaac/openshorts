@@ -112,17 +112,16 @@ function Root() {
     if (hash.startsWith('#/pricing')) return 'pricing';
     if (hash.startsWith('#/login')) return 'login';
     if (hash === '#legal') return 'legal';
-    // The app lives at #app (and #app?tab=… deep links). Everything else,
-    // including a bare / and the section anchors (#features, #pricing…) and
-    // #landing, is the landing page. There is deliberately no "returning
-    // visitor" shortcut into the app: the static fallback is the landing, so
-    // swapping it for the app after hydration made / jump a second after load,
-    // and the logo of every page has to reach the landing.
+    // The app lives at #app (and #app?tab=… deep links), and the bare root /
+    // opens straight into the app in this self-hosted fork. Section anchors
+    // (#features, #pricing…), #landing and anything else unknown still show
+    // the landing page.
     const appTabHashes = [
       '#/generator', '#/saasshorts', '#/ai-agent', '#/ugc-gallery', '#/thumbnails',
       '#/history', '#/attempts', '#/manual-clips', '#/settings', '#/autopilot',
     ];
-    if (hash === '#app' || hash.startsWith('#app?') || hash === '#/app'
+    if (hash === '' || hash === '#' || hash === '#/'
+        || hash === '#app' || hash.startsWith('#app?') || hash === '#/app'
         || hash.startsWith('#/app/') || hash.startsWith('#/clips/')
         || appTabHashes.some((h) => hash === h || hash.startsWith(`${h}?`))) {
       return 'app';
